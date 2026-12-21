@@ -1,0 +1,20 @@
+services:
+  life-quest:
+    build: .
+    container_name: life-quest
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - PORT=3000
+      - HOST=0.0.0.0
+      - DATABASE_PATH=/app/data/life-quest.db
+      - TZ=Asia/Shanghai
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - life_quest_data:/app/data
+    mem_limit: 128m
+
+volumes:
+  life_quest_data:

@@ -1,0 +1,17 @@
+{
+  "name": "人生赏金 · Life Quest",
+  "short_name": "人生赏金",
+  "description": "把日常行动与阶段目标变成消费额度与大件碎片的人生奖励小游戏",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#fafaf9",
+  "theme_color": "#f59e0b",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

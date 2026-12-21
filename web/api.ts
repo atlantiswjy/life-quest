@@ -1,0 +1,123 @@
+import type {
+  AuthStatusResponse,
+  BootstrapResponse,
+  CheckinMutationResponse,
+  MilestoneCompleteResponse,
+  WeightLogMutationResponse,
+} from "../shared/types";
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+let unauthorizedHandler: (() => void) | null = null;
+
+/** Register the callback fired whenever a request returns 401. */
+export const onUnauthorized = (handler: (() => void) | null) => {
+  unauthorizedHandler = handler;
+};
+
+async function parseError(response: Response): Promise<ApiError> {
+  let code = "ERROR";
+  let message = `请求失败（${response.status}）`;
+  try {
+    const body = (await response.json()) as { error?: string; message?: string };
+    if (body && typeof body === "object") {
+      if (typeof body.error === "string" && body.error) code = body.error;
+      if (typeof body.message === "string" && body.message) message = body.message;
+    }
+  } catch {
+    // Non-JSON error body: keep the fallback message.
+  }
+  return new ApiError(response.status, code, message);
+}
+
+async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const headers = new Headers(init.headers);
+  headers.set("X-Requested-With", "fetch");
+  if (init.body !== undefined && init.body !== null) headers.set("Content-Type", "application/json");
+  const response = await fetch(path, { ...init, headers, credentials: "include" });
+  if (response.status === 401) {
+    unauthorizedHandler?.();
+    throw await parseError(response);
+  }
+  if (!response.ok) throw await parseError(response);
+  if (response.status === 204) return undefined as T;
+  return (await response.json()) as T;
+}
+
+export const api = {
+  get: <T>(path: string) => request<T>(path),
+  post: <T>(path: string, body?: unknown) =>
+    request<T>(path, { method: "POST", body: body === undefined ? undefined : JSON.stringify(body) }),
+  patch: <T>(path: string, body?: unknown) =>
+    request<T>(path, { method: "PATCH", body: body === undefined ? undefined : JSON.stringify(body) }),
+  delete: <T>(path: string) => request<T>(path, { method: "DELETE" }),
+};
+
+export const apiFetch = async (path: string, init: RequestInit = {}) => {
+  const headers = new Headers(init.headers);
+  headers.set("X-Requested-With", "fetch");
+  return fetch(path, { ...init, headers, credentials: "include" });
+};
+
+export const apiDownload = async (path: string, filename: string) => {
+  const response = await apiFetch(path);
+  if (response.status === 401) {
+    unauthorizedHandler?.();
+    throw await parseError(response);
+  }
+  if (!response.ok) throw await parseError(response);
+  const blob = await response.blob();
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+};
+
+export const authApi = {
+  status: () => api.get<AuthStatusResponse>("/api/auth/status"),
+  login: (password: string) => api.post<{ ok: true }>("/api/auth/login", { password }),
+  logout: () => api.post<{ ok: true }>("/api/auth/logout"),
+  changePassword: (currentPassword: string, newPassword: string) =>
+    api.post<{ ok: true }>("/api/auth/password", { currentPassword, newPassword }),
+};
+
+export const exportApi = {
+  download: (filename: string) => apiDownload("/api/export", filename),
+};
+
+export const rest = {
+  bootstrap: () => api.get<BootstrapResponse>("/api/bootstrap"),
+  checkin: (actionId: string) =>
+    api.post<CheckinMutationResponse>(`/api/actions/${encodeURIComponent(actionId)}/checkin`, {}),
+  undoCheckin: (checkinId: string) => api.delete<{ ok: true; bootstrap: BootstrapResponse }>(
+    `/api/checkins/${encodeURIComponent(checkinId)}`,
+  ),
+  logWeight: (goalId: string, body: { weightKg: number; note?: string }) =>
+    api.post<WeightLogMutationResponse>(`/api/goals/${encodeURIComponent(goalId)}/weight`, body),
+  completeMilestone: (milestoneId: string) =>
+    api.post<MilestoneCompleteResponse>(`/api/milestones/${encodeURIComponent(milestoneId)}/complete`, {}),
+  redeemWish: (wishId: string) =>
+    api.post<{ wish: import("../shared/types").WishItem; bootstrap: BootstrapResponse }>(
+      `/api/wishes/${encodeURIComponent(wishId)}/redeem`,
+      {},
+    ),
+  resistWish: (wishId: string) =>
+    api.post<{ wish: import("../shared/types").WishItem; bootstrap: BootstrapResponse }>(
+      `/api/wishes/${encodeURIComponent(wishId)}/resist`,
+      {},
+    ),
+};
