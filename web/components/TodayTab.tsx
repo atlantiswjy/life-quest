@@ -1,7 +1,8 @@
-import { Camera, Check, ChevronDown, ChevronUp, Clock, Plus, Radar, Scale, ShieldCheck, Zap } from "lucide-react";
+import { Camera, Check, ChevronDown, ChevronUp, Clock, HeartHandshake, Plus, Radar, Scale, ShieldCheck, TrendingUp, Zap } from "lucide-react";
 import { useMemo, useRef, useState, type ChangeEvent, type FormEvent } from "react";
 import type { ActionItem, FocusTask, Goal, RadarHealth, RadarProject } from "../../shared/types";
 import { rest } from "../api";
+import { enqueueMutation, isNetworkError, isOffline } from "../offlineQueue";
 import { useApp, useNow } from "../store";
 import {
   bucketById,
@@ -79,8 +80,14 @@ export function TodayTab() {
   const handleCheckin = async (action: ActionItem, originKey: string) => {
     if (pendingId) return;
     setPendingId(action.id);
+    if (isOffline()) {
+      enqueueMutation({ kind: "checkin", actionId: action.id, date: data.today || undefined });
+      toast({ kind: "info", title: "已暂存，联网后自动同步", detail: action.title });
+      setPendingId(null);
+      return;
+    }
     try {
-      const result = await rest.checkin(action.id);
+      const result = await rest.checkin(action.id, data.today ? { date: data.today } : {});
       setBootstrap(result.bootstrap);
       setPopping((current) => ({ ...current, [originKey]: Date.now() }));
       toast({ kind: "reward", title: `+${yuan(action.rewardAmount)}`, detail: `${action.title} · 已存入 ${bucketById(buckets, action.bucketId)?.name ?? ""}` });
@@ -92,7 +99,12 @@ export function TodayTab() {
         });
       }
     } catch (error) {
-      notifyError(error);
+      if (isNetworkError(error)) {
+        enqueueMutation({ kind: "checkin", actionId: action.id, date: data.today || undefined });
+        toast({ kind: "info", title: "已暂存，联网后自动同步", detail: action.title });
+      } else {
+        notifyError(error);
+      }
     } finally {
       setPendingId(null);
     }
@@ -214,6 +226,10 @@ export function TodayTab() {
         </div>
       </section>
 
+      <RealOutcomesStrip />
+
+      {stats.recovery?.needsRecovery && <RecoveryCard />}
+
       {freezeActive && stats.redemptionFreezeUntil && (
         <p className="flex items-center gap-2 rounded-2xl bg-amber-50 px-4 py-3 text-xs font-semibold text-amber-700 dark:bg-amber-400/10 dark:text-amber-300">
           <Clock size={14} aria-hidden />
@@ -310,6 +326,11 @@ export function TodayTab() {
             <p className="tnum mt-0.5 text-xs text-stone-500 dark:text-slate-400">
               {weeklyBonus.claimed ? "周全勤奖已领取 🎉" : `满 ${weeklyBonus.requiredDays} 天得 +${yuan(weeklyBonus.bonusAmount)} 周全勤奖`}
             </p>
+            {stats.recovery?.restDaysUsedThisMonth > 0 && (
+              <p className="mt-1 text-[11px] font-medium text-stone-400 dark:text-slate-500">
+                本月已自动启用 {stats.recovery.restDaysUsedThisMonth}/{stats.recovery.restDaysMaxPerMonth} 天休整保底
+              </p>
+            )}
           </div>
           <span className="tnum text-lg font-black text-amber-600 dark:text-amber-300">
             {weeklyBonus.activeDays}/{weeklyBonus.requiredDays} 天
@@ -357,7 +378,7 @@ export function TodayTab() {
         </div>
       </section>
 
-      <ProjectRadar projects={data.radarProjects} />
+      <ProjectRadar projects={data.radarProjects} syncStale={Boolean(stats.syncHealth?.stale)} />
 
       {actionModal && <ActionFormModal action={actionModal.action} onClose={() => setActionModal(null)} />}
     </div>
@@ -482,7 +503,61 @@ function FocusTaskList({ tasks }: { tasks: FocusTask[] }) {
   );
 }
 
-function ProjectRadar({ projects }: { projects: RadarProject[] }) {
+function RealOutcomesStrip() {
+  const { data } = useApp();
+  const outcomes = data.stats.realOutcomes;
+  if (!outcomes) return null;
+  const delta = outcomes.weightDeltaKg;
+  const weightLabel =
+    delta === null || delta === undefined
+      ? "待称重"
+      : `${delta > 0 ? "+" : ""}${delta.toFixed(1)}kg`;
+  return (
+    <section className="card px-4 py-3.5">
+      <div className="flex items-center gap-1.5 text-xs font-bold text-stone-500 dark:text-slate-400">
+        <TrendingUp size={14} aria-hidden />
+        真实结果
+      </div>
+      <div className="mt-2.5 grid grid-cols-3 gap-2">
+        <div className="min-w-0">
+          <p className="truncate text-[11px] font-medium text-stone-400 dark:text-slate-500">本月真实入账</p>
+          <p className="tnum mt-0.5 truncate text-base font-black">{yuan(outcomes.monthlyGrossRevenue)}</p>
+        </div>
+        <div className="min-w-0 border-l border-stone-100 pl-3 dark:border-slate-700/60">
+          <p className="truncate text-[11px] font-medium text-stone-400 dark:text-slate-500">本月真实交付</p>
+          <p className="tnum mt-0.5 truncate text-base font-black">{outcomes.monthlyDeliveries} 项</p>
+        </div>
+        <div className="min-w-0 border-l border-stone-100 pl-3 dark:border-slate-700/60">
+          <p className="truncate text-[11px] font-medium text-stone-400 dark:text-slate-500">体重变化</p>
+          <p className="tnum mt-0.5 truncate text-base font-black">{weightLabel}</p>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function RecoveryCard() {
+  const { data } = useApp();
+  const recovery = data.stats.recovery;
+  if (!recovery?.needsRecovery) return null;
+  return (
+    <section className="rounded-3xl border border-amber-200/70 bg-amber-50/70 px-4 py-4 dark:border-amber-400/20 dark:bg-amber-400/10">
+      <div className="flex items-start gap-3">
+        <span className="grid size-9 shrink-0 place-items-center rounded-2xl bg-amber-100 text-amber-600 dark:bg-amber-400/20 dark:text-amber-300">
+          <HeartHandshake size={18} aria-hidden />
+        </span>
+        <div className="min-w-0">
+          <p className="text-sm font-bold">欢迎回来 · 你的碎片和余额都完整保留着</p>
+          <p className="mt-1 text-xs font-medium leading-relaxed text-stone-600 dark:text-slate-300">
+            先做一件 15 分钟小事重新上轨：{recovery.suggestedActionTitle ?? "随便完成一项今日行动"}
+          </p>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function ProjectRadar({ projects, syncStale }: { projects: RadarProject[]; syncStale: boolean }) {
   const [open, setOpen] = useState(false);
   if (projects.length === 0) return null;
   const quietCount = projects.filter((project) => project.health === "quiet").length;
@@ -497,6 +572,12 @@ function ProjectRadar({ projects }: { projects: RadarProject[] }) {
         <span className="flex items-center gap-2">
           <Radar size={16} aria-hidden />
           项目雷达 · 共 {projects.length} 个项目（{quietCount} 个近期静默）
+          {syncStale && (
+            <span className="flex items-center gap-1.5 text-xs font-medium text-amber-600 dark:text-amber-300">
+              <span className="size-1.5 rounded-full bg-amber-500" aria-hidden />
+              同步已超 12h 未更新
+            </span>
+          )}
         </span>
         {open ? <ChevronUp size={16} aria-hidden /> : <ChevronDown size={16} aria-hidden />}
       </button>
@@ -571,6 +652,21 @@ function WeightQuickLog({ goal }: { goal: Goal }) {
       return;
     }
     setBusy(true);
+    if (isOffline()) {
+      enqueueMutation({
+        kind: "weight_log",
+        goalId: goal.id,
+        weightKg: parsed,
+        date: data.today || undefined,
+        note: undefined,
+        photoBase64: photo ?? undefined,
+      });
+      setBusy(false);
+      setValue("");
+      setPhoto(null);
+      toast({ kind: "info", title: "已暂存，联网后自动同步", detail: `${parsed.toFixed(1)}kg` });
+      return;
+    }
     try {
       const result = await rest.logWeight(goal.id, {
         weightKg: parsed,
@@ -594,7 +690,21 @@ function WeightQuickLog({ goal }: { goal: Goal }) {
         })),
       );
     } catch (error) {
-      notifyError(error);
+      if (isNetworkError(error)) {
+        enqueueMutation({
+          kind: "weight_log",
+          goalId: goal.id,
+          weightKg: parsed,
+          date: data.today || undefined,
+          note: undefined,
+          photoBase64: photo ?? undefined,
+        });
+        setValue("");
+        setPhoto(null);
+        toast({ kind: "info", title: "已暂存，联网后自动同步", detail: `${parsed.toFixed(1)}kg` });
+      } else {
+        notifyError(error);
+      }
     } finally {
       setBusy(false);
     }

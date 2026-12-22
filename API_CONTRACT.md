@@ -1,4 +1,4 @@
-# Life Quest API Contract (v2)
+# Life Quest API Contract (v3)
 
 All JSON endpoints are served under `/api/*`.
 All browser state-changing requests (`POST`, `PATCH`, `DELETE`) MUST include header `X-Requested-With: fetch`.
@@ -6,63 +6,51 @@ Dates use `Asia/Shanghai` (`YYYY-MM-DD`). Currency amounts are exact non-negativ
 
 ## Health & Auth
 - `GET /api/health` -> `{ ok: true, time: string }` (always public)
-- `GET /api/auth/status` -> `AuthStatusResponse` (`{ authRequired, authenticated }`)
-- `POST /api/auth/login` -> `{ password }` -> sets `HttpOnly; SameSite=Lax` cookie (`lq_session`, 30d), returns `{ ok: true }`. Rate limited (10 failed / 15 min per IP -> 429).
-- `POST /api/auth/logout` -> clears cookie & deletes DB session -> `{ ok: true }`
-- `POST /api/auth/password` -> `{ currentPassword, newPassword }` (min 8 chars) -> rotates session & revokes others -> `{ ok: true }`
+- `GET /api/auth/status` -> `AuthStatusResponse`
+- `POST /api/auth/login` / `POST /api/auth/logout` / `POST /api/auth/password`
 
 ## State Bootstrap & Export (Player Auth)
-- `GET /api/bootstrap` -> `BootstrapResponse` (auto-releases mature `escrow_rewards` whose `release_at <= now` before returning)
-- `GET /api/export` -> JSON export snapshot of all user data (no secrets)
+- `GET /api/bootstrap` -> `BootstrapResponse` (includes `stats.realOutcomes`, `stats.recovery`, `stats.syncHealth`, `stats.reflectionSummary`)
+- `GET /api/export` -> full JSON snapshot (no secrets)
 
-## Monthly Base Budget & Anti-Inflation Rules (Never Punish Efficiency!)
-- Monthly base budget cap defaults to `1000` CNY (`settings.monthly_base_budget_cap`, configurable by verifier/env `MONTHLY_BASE_BUDGET_CAP`).
-- Weekly bonus defaults to `50` CNY (`WEEKLY_BONUS_AMOUNT`, 5 active days).
-- Base earnings (`checkin`, `milestone`, `weekly_bonus`, `focus_task`) are NEVER reduced for completing work fast.
-- If a base reward pushes `monthlyBaseEarned` above `monthlyBaseBudgetCap`:
-  - The portion up to the cap is credited as cash balance to the target bucket.
-  - Any excess above the cap is NEVER lost: it accumulates into `overflow_credit` and converts into bonus shards at `1 shard` per `150 CNY` overflow (remainder kept for subsequent rewards), logged as `overflow_shard`!
-- Revenue commission rewards (`revenue`) are tracked separately and do NOT consume the ¥1,000 base budget cap.
+## Monthly Base Budget & Efficiency Rules
+- Default `monthlyBaseBudgetCap = 1000` CNY (`MONTHLY_BASE_BUDGET_CAP`). Weekly bonus = `50` CNY (5 active days).
+- Completing tasks fast is NEVER penalized. Overflow above monthly base cap accumulates into `overflow_credit` and converts at `1 shard` per `150 CNY`.
+- Revenue commission (`revenue`) bypasses the base cap. Refunds reverse commission via `revenue_refund` (capped at available bucket balance, never negative).
+- Server runs an unref'd background timer (every 5 minutes) to release mature 48h `escrow_rewards` automatically.
 
-## Daily Actions & Check-ins (Player Auth)
-- `POST /api/actions` -> `{ title, rewardAmount, bucketId, goalId?, maxPerDay? }` -> `{ action, bootstrap }` (when `verifierEnabled`, player-created action `rewardAmount` is capped at `30` CNY)
-- `PATCH /api/actions/:id` -> `{ title?, rewardAmount?, bucketId?, goalId?, maxPerDay?, archived?, sortOrder? }` -> `{ action, bootstrap }` (when `verifierEnabled`, player cannot raise `rewardAmount` above existing value or `30`)
-- `DELETE /api/actions/:id` -> archives action -> `{ ok: true, bootstrap }`
-- `POST /api/actions/:id/checkin` -> `{ date?, note? }` -> `CheckinMutationResponse` (today or yesterday; enforces `maxPerDay`; rejects archived/inactive goals; respects monthly budget overflow rule)
-- `DELETE /api/checkins/:id` -> undo check-in (today/yesterday; reverses weekly bonus atomically if needed; rejects 409 if balance insufficient) -> `{ ok: true, bootstrap }`
+## Player Endpoints
+- Daily actions & check-ins: `POST/PATCH/DELETE /api/actions`, `POST /api/actions/:id/checkin`, `DELETE /api/checkins/:id`
+- Weight photo weigh-in: `POST /api/goals/:id/weight` (strict JPEG/PNG/WebP structure validation + SHA-256 global dedup + verified log immutability), `GET /api/weight-logs/:id/photo`
+- Goals, milestones & focus tasks: `POST/PATCH/DELETE /api/goals`, `POST/PATCH/DELETE /api/milestones`, `POST /api/milestones/:id/complete` (blocked `403 VERIFIER_REQUIRED` in verifier mode), `POST /api/milestones/:id/submit`, `POST /api/focus-tasks/:id/submit`
+- Buckets & transfers: `POST/PATCH /api/buckets`, `POST /api/buckets/transfer`
+- Wishes:
+  - `POST /api/wishes` (supports `wishType?: 'item' | 'experience'`, default `'item'`)
+  - `PATCH /api/wishes/:id` (cannot shorten `coolingUntil`)
+  - `POST /api/wishes/:id/redeem` (checks cooling, balance, shards, and `redemptionFreezeUntil`)
+  - `POST /api/wishes/:id/resist`
+  - `POST /api/wishes/:id/reflect` -> `{ rating: 'worth_it' | 'meh' | 'regret', note?: string }` -> records 30-day (or post-redemption) value reflection on redeemed wishes -> `{ wish, bootstrap }`
+  - `POST /api/wishes/parse-link` -> `{ textOrUrl: string }` -> extracts first `http(s)://` URL, validates SSRF safety (blocks localhost/private/link-local IPs & DNS rebinding targets), fetches public HTML (`<= 1MB`, 5s timeout) and extracts `{ title, price, imageUrl, productUrl }` (`ParsedWishLinkResponse`)!
+  - `DELETE /api/wishes/:id`
 
-## Weight Logs & Photo Verification (Player Auth)
-- `POST /api/goals/:id/weight` -> `{ weightKg: number (25..300), date?: string (past 30d, never future), note?: string, photoBase64?: string }`
-  - When `verifierEnabled === true`: `photoBase64` is REQUIRED (`400 PHOTO_REQUIRED`).
-  - Image validated as real JPEG/PNG/WebP (`<= 5MB` decoded). Server computes `photo_sha256` and rejects reused photos across any existing weight log (`409 DUPLICATE_PHOTO`).
-  - Photo saved to `<DATA_DIR>/uploads/<sha256>.<ext>`.
-  - When `verifierEnabled === true`, log starts as `verificationStatus = 'pending'` and does NOT unlock weight milestones until approved by verifier. When `verifierEnabled === false`, log auto-verifies (`verified`) and evaluates 3-day consecutive stabilization immediately.
-- `GET /api/weight-logs/:id/photo` -> streams the uploaded scale photo binary (player auth).
+## Recovery Mode & Auto Rest Days (Zero Guilt)
+- Streak computation automatically grants up to **2 silent rest days per calendar month** (Asia/Shanghai) bridging 1-day gaps without breaking `currentStreakDays`.
+- If user has prior activity and `daysSinceLastActivity >= 3`, `stats.recovery.needsRecovery = true` with a quiet 15-minute `suggestedActionTitle`.
 
-## Goals, Milestones & Focus Tasks (Player Auth)
-- `POST /api/goals` / `PATCH /api/goals/:id` / `DELETE /api/goals/:id`
-- `POST /api/goals/:id/milestones` / `PATCH /api/milestones/:id` / `DELETE /api/milestones/:id` (when `verifierEnabled`, player cannot raise `rewardAmount`/`rewardShards` of existing milestones; completed milestones are immutable `409`)
-- `POST /api/milestones/:id/complete` -> completes non-weight milestone directly ONLY when `verifierEnabled === false`. When `verifierEnabled === true`, returns `403 VERIFIER_REQUIRED`!
-- `POST /api/milestones/:id/submit` -> `{ note?, evidenceUrl? }` -> submits non-weight uncompleted milestone for verifier review (`reviewStatus = 'pending_review'`) -> `{ milestone, bootstrap }`
-- `POST /api/focus-tasks/:id/submit` -> `{ note?, evidenceUrl? }` -> submits an active focus task for verifier review (`status = 'pending_review'`) -> `{ focusTask, bootstrap }`
-
-## Buckets, Transfers & Wishlist (Player Auth)
-- `POST /api/buckets` / `PATCH /api/buckets/:id` / `POST /api/buckets/transfer`
-- `POST /api/wishes` / `PATCH /api/wishes/:id` / `DELETE /api/wishes/:id` / `POST /api/wishes/:id/resist`
-- `POST /api/wishes/:id/redeem` -> atomic redemption; additionally rejects `409 REDEMPTION_FROZEN` if `now < stats.redemptionFreezeUntil`!
-
-## Verifier API (`/api/verifier/*` — Independent Verifier Bearer Token Only!)
-All `/api/verifier/*` endpoints require `Authorization: Bearer <VERIFIER_API_KEY>` (constant-time compare; 503 if `VERIFIER_API_KEY` not configured, 401 if invalid). Exempt from browser CSRF.
+## Verifier API (`/api/verifier/*` — Independent Bearer Token Only!)
+Requires `Authorization: Bearer <VERIFIER_API_KEY>` (constant-time compare; 503 if unset, 401 if invalid).
 - `GET /api/verifier/pending` -> `{ pendingMilestones, pendingWeightLogs, pendingFocusTasks, unreleasedEscrow }`
-- `GET /api/verifier/weight-logs/:id/photo` -> streams scale photo for verifier visual inspection
-- `POST /api/verifier/milestones/:id/approve` -> `{ evidenceType, evidenceSummary, evidenceHash?, splitRelease?: boolean (default true when rewardAmount >= 100 -> 70% immediate + 30% escrow 48h), verifiedBy? }` -> `{ milestone, escrow, bootstrap }`
-- `POST /api/verifier/milestones/:id/reject` -> `{ reason, verifiedBy? }` -> `{ milestone, bootstrap }`
-- `POST /api/verifier/weight-logs/:id/approve` -> `{ verifiedWeightKg?, verifiedBy?, note? }` -> marks weight log `verified`, updates `goals.current_weight`, runs consecutive 3-day verified stabilization check -> `{ weightLog, unlockedMilestones, bootstrap }`
-- `POST /api/verifier/weight-logs/:id/reject` -> `{ reason, verifiedBy? }` -> marks weight log `rejected` -> `{ weightLog, bootstrap }`
-- `POST /api/verifier/focus-tasks/:id/approve` -> `{ evidenceType, evidenceSummary, evidenceHash?, includeStarterBonus?: boolean, splitRelease?: boolean, verifiedBy? }` -> `{ focusTask, escrow, bootstrap }`
-- `POST /api/verifier/focus-tasks/:id/reject` -> `{ reason, verifiedBy? }` -> `{ focusTask, bootstrap }`
-- `POST /api/verifier/revenue` -> `{ source, netRevenue, commissionRate? (0.05..0.3, default 0.12), bucketId?, summary?, evidenceHash?, verifiedBy? }` -> credits `Math.round(netRevenue * commissionRate)` bypassing base monthly cap -> `{ awardedAmount, bootstrap }`
-- `POST /api/verifier/sync-projects` -> `{ projects: Array<{ externalId, title, category, status, heartbeatDays, lastActivityAt, summary?, nextAction?, sourceUrl? }>, focusTasks?: Array<{ externalId, projectExternalId?, projectTitle?, title, priorityScore, isUrgent?, dueAt?, baseRewardAmount, starterBonusAmount?, rewardShards?, bucketId?, source?, reason? }> }` -> silently upserts project radar & top focus tasks (archives stale synced focus tasks not in payload if `replaceFocusTasks: true`) -> `{ ok: true, syncedProjects, syncedFocusTasks, bootstrap }`
-- `POST /api/verifier/wishes` -> `{ title, price, bucketId?, shardsRequired?, coolingHours?, imageUrl?, productUrl?, note? }` -> creates wish with automatic price-tier cooling & shards if omitted -> `{ wish, bootstrap }`
-- `POST /api/verifier/audit/untracked-spend` -> `{ amount, summary, occurredDate?, freezeHours? (default 72) }` -> logs untracked spend (NO negative balance!) and sets `redemption_freeze_until` -> `{ record, bootstrap }`
-- `POST /api/verifier/escrow/release` -> releases all mature escrow rewards -> `{ releasedCount, releasedAmount, bootstrap }`
+- `GET /api/verifier/weight-logs/:id/photo`
+- `POST /api/verifier/milestones/:id/approve` & `reject`
+- `POST /api/verifier/weight-logs/:id/approve` & `reject`
+- `POST /api/verifier/focus-tasks/:id/approve` & `reject`
+- `POST /api/verifier/revenue` -> `{ externalId?, source, netRevenue, commissionRate? (0.05..0.3, default 0.12), bucketId?, summary?, evidenceHash?, verifiedBy? }`
+  - When `externalId` is provided, deduplicated strictly by `(source, external_id)`! Duplicate calls return `200 { ok: true, duplicate: true, awardedAmount: 0, bootstrap }`.
+  - Records `netRevenue` into `revenue_events` so `stats.realOutcomes.monthlyGrossRevenue` tracks true net income!
+- `POST /api/verifier/revenue/refund` -> `{ externalId, source, refundAmount, reason?, verifiedBy? }`
+  - Idempotent by refund `externalId`! Reverses corresponding commission (deducting up to current bucket balance, never negative!) and records `revenue_refund` ledger + audit -> `{ ok: true, duplicate?: boolean, reversedAmount, bootstrap }`
+- `POST /api/verifier/sync-projects` -> `{ projects, focusTasks?, replaceFocusTasks?, syncSource? }`
+  - Updates `settings.last_sync_at` and `settings.last_sync_source` for `stats.syncHealth`.
+- `POST /api/verifier/wishes` -> `{ title?, textOrUrl?, wishType?, price?, bucketId?, shardsRequired?, coolingHours?, imageUrl?, productUrl?, note? }` (if `textOrUrl` provided and `title` missing, auto-parses link metadata!)
+- `POST /api/verifier/audit/untracked-spend` -> `{ externalId?, amount, summary, occurredDate?, freezeHours? (default 72) }` (idempotent when `externalId` is supplied!)
+- `POST /api/verifier/escrow/release` -> releases mature escrow rewards

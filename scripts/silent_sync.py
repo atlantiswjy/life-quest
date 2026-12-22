@@ -1,99 +1,146 @@
 #!/usr/bin/env python3
-"""
-Silent read-only workspace & project radar sync for Life Quest v2.
-
-Reads configured local project sources (optional Multica board JSON + local Git repo
-activity timestamps) and pushes a concise project radar + top-3 focus tasks to
-POST /api/verifier/sync-projects with zero popups and zero manual prompting.
-
-Configuration (via environment variables or .local/sync.env):
-  LIFE_QUEST_URL      e.g. https://quest.example.com
-  VERIFIER_API_KEY    Bearer token matching server VERIFIER_API_KEY
-  MULTICA_SYNC_SCRIPT Optional path to a CLI returning project/board JSON
-"""
+"""Silent read-only workspace and project radar sync for Life Quest v3."""
 
 from __future__ import annotations
 
+import argparse
+import hashlib
 import json
 import os
 import subprocess
 import sys
 import urllib.error
-import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-
-ROOT = Path(__file__).resolve().parent.parent
-
-
-def load_env_file(path: Path) -> None:
-    if not path.is_file():
-        return
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        key = key.strip()
-        value = value.strip().strip('"').strip("'")
-        if key and key not in os.environ:
-            os.environ[key] = value
+from common import (
+    DEFAULT_OUTBOX_PATH,
+    ROOT,
+    flush_outbox,
+    is_transient_error,
+    load_env_file,
+    no_window_kwargs,
+    read_json,
+    read_outbox,
+    request_json,
+    save_outbox,
+    write_json_atomic,
+)
 
 
-def _no_window_kwargs() -> dict[str, Any]:
-    if sys.platform == "win32":
-        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
-    return {}
+SYNC_SOURCE = "silent-sync-v3"
+DEFAULT_HEARTBEAT_DAYS = 30
+
+
+def run_sync_command(script: str, command: str) -> dict[str, Any]:
+    process = subprocess.run(
+        [sys.executable, "-X", "utf8", script, command],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+        **no_window_kwargs(),
+    )
+    if process.returncode != 0:
+        message = (process.stderr or process.stdout or "").strip()
+        raise RuntimeError(f"{command} failed: {message}")
+    output = process.stdout.strip()
+    try:
+        parsed = json.loads(output)
+    except json.JSONDecodeError as error:
+        start = output.find("{")
+        end = output.rfind("}")
+        if start < 0 or end <= start:
+            raise RuntimeError(f"{command} returned invalid JSON") from error
+        parsed = json.loads(output[start : end + 1])
+    if not isinstance(parsed, dict):
+        raise RuntimeError(f"{command} must return a JSON object")
+    return parsed
+
+
+def project_list(response: dict[str, Any]) -> list[dict[str, Any]]:
+    raw = response.get("projects", response.get("data", []))
+    return [item for item in raw if isinstance(item, dict)] if isinstance(raw, list) else []
+
+
+def board_project_list(response: dict[str, Any]) -> list[dict[str, Any]]:
+    raw = response.get("projects", response.get("board", response.get("data", [])))
+    return [item for item in raw if isinstance(item, dict)] if isinstance(raw, list) else []
+
+
+def normalize_title(value: Any) -> str:
+    return " ".join(str(value or "").casefold().split())
+
+
+def normalize_local_paths(value: Any) -> list[str]:
+    if isinstance(value, str):
+        values = [value]
+    elif isinstance(value, (list, tuple)):
+        values = value
+    else:
+        values = []
+    return [str(item).replace("\\", "/").casefold().rstrip("/") for item in values if str(item).strip()]
+
+
+def _safe_datetime(value: Any) -> datetime | None:
+    if value in (None, ""):
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    except ValueError:
+        return None
 
 
 def latest_repo_activity_iso(paths: list[str]) -> str | None:
     best: datetime | None = None
-    for raw in paths:
-        p = Path(raw)
-        if not p.exists():
+    for raw_path in paths:
+        path = Path(raw_path)
+        if not path.exists():
             continue
-        # Prefer real git commit timestamp when repo exists
-        if (p / ".git").exists():
+        if (path / ".git").exists():
             try:
-                proc = subprocess.run(
-                    ["git", "-C", str(p), "log", "-1", "--format=%cI"],
+                process = subprocess.run(
+                    ["git", "-C", str(path), "log", "-1", "--format=%cI"],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
                     timeout=5,
-                    **_no_window_kwargs(),
+                    **no_window_kwargs(),
                 )
-                ts = proc.stdout.strip()
-                if proc.returncode == 0 and ts:
-                    dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-                    if best is None or dt > best:
-                        best = dt
+                timestamp = process.stdout.strip()
+                if process.returncode == 0 and timestamp:
+                    parsed = _safe_datetime(timestamp)
+                    if parsed and (best is None or parsed > best):
+                        best = parsed
                     continue
-            except Exception:
+            except (OSError, subprocess.SubprocessError):
                 pass
         try:
-            dt = datetime.fromtimestamp(p.stat().st_mtime, tz=timezone.utc)
-            if best is None or dt > best:
-                best = dt
-        except Exception:
-            pass
-    return best.astimezone(timezone.utc).isoformat() if best else None
+            parsed = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+            if best is None or parsed > best:
+                best = parsed
+        except OSError:
+            continue
+    return best.isoformat() if best else None
 
 
 def classify_project(title: str) -> tuple[str, int]:
-    lower = title.lower()
-    if any(k in lower for k in ("急单", "接单", "闲鱼", "校园墙", "运营", "客户")):
+    lower = title.casefold()
+    if any(keyword in lower for keyword in ("urgent", "client", "deadline", "ops", "急单", "接单", "客户")):
         return "ops", 2
-    if any(k in lower for k in ("3d", "建模", "视频", "blender", "remotion", "创作")):
+    if any(keyword in lower for keyword in ("3d", "model", "video", "blender", "remotion", "creative", "建模", "视频")):
         return "creative", 7
-    if any(k in lower for k in ("财务", "账本", "beancount", "家庭", "生活", "赏金")):
+    if any(keyword in lower for keyword in ("finance", "ledger", "beancount", "family", "life", "财务", "家庭", "生活")):
         return "life", 14
     return "dev", 3
 
 
 def map_status(raw: str) -> str:
-    raw = (raw or "").lower()
+    raw = (raw or "").casefold()
     if raw in ("in_progress", "active"):
         return "active"
     if raw in ("paused", "on_hold"):
@@ -103,72 +150,189 @@ def map_status(raw: str) -> str:
     return "waiting"
 
 
-def fetch_board_summary(sync_script: str) -> dict[str, Any]:
-    proc = subprocess.run(
-        [sys.executable, "-X", "utf8", sync_script, "board-summary"],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=20,
-        **_no_window_kwargs(),
+def _project_lookup(list_projects: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    lookup: dict[str, dict[str, Any]] = {}
+    for project in list_projects:
+        title = normalize_title(project.get("title") or project.get("name"))
+        if title:
+            lookup[title] = project
+        for local_path in normalize_local_paths(project.get("local_paths") or project.get("localPaths")):
+            lookup.setdefault(local_path, project)
+    return lookup
+
+
+def _match_project(project: dict[str, Any], lookup: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
+    title = normalize_title(project.get("title") or project.get("name"))
+    if title and title in lookup:
+        return lookup[title]
+    for local_path in normalize_local_paths(project.get("local_paths") or project.get("localPaths")):
+        if local_path in lookup:
+            return lookup[local_path]
+    return None
+
+
+def _stable_external_id(project: dict[str, Any], matched: dict[str, Any] | None) -> str:
+    raw_id = None
+    for candidate_source in (matched, project):
+        if not candidate_source:
+            continue
+        for key in ("id", "uuid", "externalId"):
+            candidate = str(candidate_source.get(key) or "").strip()
+            if candidate and candidate not in ("null", "undefined"):
+                raw_id = candidate
+                break
+        if raw_id:
+            break
+    if raw_id:
+        prefix = "multica" if matched else "local"
+        return f"{prefix}:{raw_id}"
+    title = str(project.get("title") or "").strip()
+    local_paths = normalize_local_paths(project.get("local_paths"))
+    digest = hashlib.sha256((title + "\0" + "\0".join(local_paths)).encode("utf-8")).hexdigest()
+    return f"project:{digest}"
+
+
+def _thread_records(value: Any) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    if isinstance(value, dict):
+        for key in ("threads", "items", "data"):
+            records.extend(_thread_records(value.get(key)))
+        if value.get("id") or value.get("title") or value.get("status"):
+            records.append(value)
+    elif isinstance(value, list):
+        for item in value:
+            records.extend(_thread_records(item))
+    return records
+
+
+def read_t3_threads(
+    *,
+    threads_dir: str | None = None,
+    state_json: str | None = None,
+    now: datetime | None = None,
+) -> list[dict[str, Any]]:
+    now = now or datetime.now(timezone.utc)
+    recent_cutoff = now - timedelta(days=7)
+    records: list[dict[str, Any]] = []
+
+    if state_json:
+        path = Path(state_json)
+        if path.is_file():
+            try:
+                records.extend(_thread_records(read_json(path, [])))
+            except OSError:
+                pass
+    if threads_dir:
+        directory = Path(threads_dir)
+        if directory.is_dir():
+            for path in sorted(directory.rglob("*.json")):
+                try:
+                    if path.stat().st_mtime >= recent_cutoff.timestamp():
+                        records.extend(_thread_records(read_json(path, [])))
+                except OSError:
+                    continue
+
+    active_records: list[dict[str, Any]] = []
+    settled_terms = {"done", "completed", "settled", "cancelled", "canceled", "archived", "idle"}
+    for record in records:
+        status = str(record.get("status") or record.get("state") or "").casefold()
+        if status in settled_terms:
+            continue
+        updated = _safe_datetime(record.get("updatedAt") or record.get("updated_at") or record.get("lastActivity"))
+        if updated and updated < recent_cutoff:
+            continue
+        if not status and not updated:
+            continue
+        active_records.append(record)
+    return active_records
+
+
+def _thread_hint(record: dict[str, Any]) -> tuple[str | None, list[str], bool]:
+    title = str(record.get("title") or record.get("name") or record.get("summary") or "").casefold()
+    local_paths = normalize_local_paths(
+        record.get("localPaths") or record.get("local_paths") or record.get("projectPaths") or record.get("path")
     )
-    if proc.returncode != 0:
-        raise RuntimeError(f"board-summary failed: {proc.stderr.strip()}")
-    return json.loads(proc.stdout)
+    urgent = str(record.get("urgent") or record.get("priority") or "").casefold() in ("true", "urgent", "high", "critical")
+    return title, local_paths, urgent
 
 
-def build_payload(board: dict[str, Any]) -> dict[str, Any]:
-    now_iso = datetime.now(timezone.utc).isoformat()
+def _thread_boost(project: dict[str, Any], threads: list[dict[str, Any]]) -> tuple[int, bool, bool]:
+    title = normalize_title(project.get("title"))
+    local_paths = set(normalize_local_paths(project.get("local_paths")))
+    boost = 0
+    urgent = False
+    matched = False
+    for thread in threads:
+        thread_title, thread_paths, thread_urgent = _thread_hint(thread)
+        path_match = any(path in local_paths for path in thread_paths)
+        title_match = bool(title and thread_title and title in thread_title)
+        if path_match or title_match:
+            matched = True
+            boost += 20
+            if thread_urgent:
+                boost += 15
+                urgent = True
+    return min(35, boost), urgent, matched
+
+
+def build_payload(board: dict[str, Any], list_response: dict[str, Any], threads: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    threads = threads or []
+    now = datetime.now(timezone.utc)
+    fallback_activity = (now - timedelta(days=30)).isoformat()
+    lookup = _project_lookup(project_list(list_response))
     radar_projects: list[dict[str, Any]] = []
     focus_candidates: list[dict[str, Any]] = []
 
-    for idx, proj in enumerate(board.get("projects", [])):
-        title = str(proj.get("title") or "").strip()
+    for project in board_project_list(board):
+        title = str(project.get("title") or project.get("name") or "").strip()
         if not title:
             continue
-        local_paths = [str(x) for x in (proj.get("local_paths") or []) if x]
+        matched = _match_project(project, lookup)
+        local_paths = [str(path) for path in (project.get("local_paths") or project.get("localPaths") or []) if str(path).strip()]
         category, heartbeat = classify_project(title)
-        status = map_status(str(proj.get("status") or "active"))
-        by_status = proj.get("by_status") or {}
+        status = map_status(str(project.get("status") or "active"))
+        by_status = project.get("by_status") or project.get("byStatus") or {}
         backlog = int(by_status.get("backlog") or 0)
         todo = int(by_status.get("todo") or 0)
-        in_progress = int(by_status.get("in_progress") or 0)
+        in_progress = int(by_status.get("in_progress") or by_status.get("inProgress") or 0)
         blocked = int(by_status.get("blocked") or 0)
-        in_review = int(by_status.get("in_review") or 0)
+        in_review = int(by_status.get("in_review") or by_status.get("inReview") or 0)
         open_count = backlog + todo + in_progress + in_review
 
-        last_activity = latest_repo_activity_iso(local_paths) or now_iso
-        try:
-            days_idle = max(
-                0,
-                int((datetime.now(timezone.utc) - datetime.fromisoformat(last_activity.replace("Z", "+00:00"))).total_seconds() // 86400),
-            )
-        except Exception:
-            days_idle = 0
+        local_activity = latest_repo_activity_iso(local_paths)
+        updated_at = matched.get("updated_at") or matched.get("updatedAt") if matched else None
+        updated_at = project.get("updated_at") or project.get("updatedAt") or updated_at
+        last_activity = local_activity or str(updated_at) if updated_at else None
+        last_activity = last_activity or fallback_activity
+        last_activity_dt = _safe_datetime(last_activity)
+        if last_activity_dt is None:
+            last_activity_dt = now - timedelta(days=30)
+            last_activity = last_activity_dt.isoformat()
+        days_idle = max(0, int((now - last_activity_dt).total_seconds() // 86400))
 
         summary_parts: list[str] = []
         if in_review:
-            summary_parts.append(f"{in_review} 项待验收")
+            summary_parts.append(f"{in_review} in review")
         if in_progress or todo:
-            summary_parts.append(f"{in_progress + todo} 项进行中")
+            summary_parts.append(f"{in_progress + todo} in progress")
         if backlog:
-            summary_parts.append(f"{backlog} 项待办")
+            summary_parts.append(f"{backlog} in backlog")
         if blocked:
-            summary_parts.append(f"{blocked} 项等待拍板")
-        summary = " · ".join(summary_parts) if summary_parts else "当前无积压"
+            summary_parts.append(f"{blocked} blocked")
+        summary = " · ".join(summary_parts) if summary_parts else "No accumulated work"
 
         next_action = ""
         if in_review:
-            next_action = f"核验并收口「{title}」待验收项"
+            next_action = f"Review and close an item in {title}"
         elif in_progress or todo:
-            next_action = f"推进「{title}」当前进行中事项"
+            next_action = f"Advance the current work item in {title}"
         elif backlog and status == "active":
-            next_action = f"启动「{title}」下一项待办（先干 15 分钟）"
+            next_action = f"Start a 15-minute next step in {title}"
 
-        ext_id = f"board-{idx}-{title[:32]}"
+        external_id = _stable_external_id(project, matched)
         radar_projects.append(
             {
-                "externalId": ext_id,
+                "externalId": external_id,
                 "title": title,
                 "category": category,
                 "status": status,
@@ -176,35 +340,48 @@ def build_payload(board: dict[str, Any]) -> dict[str, Any]:
                 "lastActivityAt": last_activity,
                 "summary": summary,
                 "nextAction": next_action,
-                "sourceUrl": "",
+                "sourceUrl": str(
+                    project.get("sourceUrl")
+                    or project.get("source_url")
+                    or (matched.get("sourceUrl") if matched else "")
+                    or ""
+                ),
             }
         )
 
-        # Build top focus candidates silently (only active projects with real open work)
         if status == "active" and open_count > 0:
-            is_urgent = category == "ops" or in_review > 0 or (days_idle >= heartbeat and open_count > 0)
+            thread_boost, thread_urgent, thread_matched = _thread_boost(project, threads)
+            is_urgent = (
+                category == "ops"
+                or in_review > 0
+                or (days_idle >= heartbeat and open_count > 0)
+                or thread_urgent
+            )
             score = 50
             if category == "ops":
                 score += 22
-            if in_review > 0:
+            if in_review:
                 score += 18
-            if in_progress + todo > 0:
+            if in_progress + todo:
                 score += 12
             if days_idle >= heartbeat:
                 score += min(15, days_idle * 2)
+            score += thread_boost
             base_reward = 80 if category == "ops" else 60
             starter_bonus = 15 if is_urgent else 0
             reason = (
-                f"连续 {days_idle} 天未推进，先做 15 分钟启动"
+                f"Idle for {days_idle} days; start a focused 15-minute step"
                 if days_idle >= heartbeat
-                else f"{summary}"
+                else summary
             )
+            if thread_matched:
+                reason = f"Active T3 thread linked to this project; {reason}"
             focus_candidates.append(
                 {
-                    "externalId": f"focus-{ext_id}",
-                    "projectExternalId": ext_id,
+                    "externalId": f"focus:{external_id}",
+                    "projectExternalId": external_id,
                     "projectTitle": title,
-                    "title": next_action or f"推进「{title}」关键进展",
+                    "title": next_action or f"Advance {title}",
                     "priorityScore": min(100, score),
                     "isUrgent": is_urgent,
                     "dueAt": None,
@@ -212,7 +389,7 @@ def build_payload(board: dict[str, Any]) -> dict[str, Any]:
                     "starterBonusAmount": starter_bonus,
                     "rewardShards": 1 if base_reward >= 80 else 0,
                     "bucketId": "tech" if category in ("ops", "dev") else "general",
-                    "source": "workspace-sync",
+                    "source": SYNC_SOURCE,
                     "reason": reason,
                 }
             )
@@ -221,32 +398,45 @@ def build_payload(board: dict[str, Any]) -> dict[str, Any]:
     return {
         "projects": radar_projects,
         "focusTasks": focus_candidates[:3],
-        "replaceFocusTasks": False,
+        "replaceFocusTasks": True,
+        "syncSource": SYNC_SOURCE,
     }
 
 
 def push_sync(base_url: str, api_key: str, payload: dict[str, Any]) -> dict[str, Any]:
-    url = base_url.rstrip("/") + "/api/verifier/sync-projects"
-    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=data,
-        method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
-            "User-Agent": "life-quest-silent-sync/2.0",
+    response = request_json(
+        "POST",
+        base_url.rstrip("/") + "/api/verifier/sync-projects",
+        payload,
+        api_key=api_key,
+    )
+    return response if isinstance(response, dict) else {}
+
+
+def _record_sync_result(success: bool, path: Path) -> None:
+    state = read_json(path, {})
+    failures = int(state.get("consecutiveFailures", 0)) if isinstance(state, dict) else 0
+    failures = 0 if success else failures + 1
+    write_json_atomic(
+        path,
+        {
+            "consecutiveFailures": failures,
+            "lastSuccessAt": datetime.now(timezone.utc).isoformat() if success else state.get("lastSuccessAt"),
+            "lastFailureAt": None if success else datetime.now(timezone.utc).isoformat(),
         },
     )
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        return json.loads(resp.read().decode("utf-8"))
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--outbox-path", default=os.environ.get("OUTBOX_PATH", str(DEFAULT_OUTBOX_PATH)))
+    args = parser.parse_args()
     load_env_file(ROOT / ".local" / "sync.env")
     base_url = os.environ.get("LIFE_QUEST_URL", "").strip()
     api_key = os.environ.get("VERIFIER_API_KEY", "").strip()
     sync_script = os.environ.get("MULTICA_SYNC_SCRIPT", "").strip()
+    outbox_path = Path(os.environ.get("OUTBOX_PATH", args.outbox_path))
+    sync_state_path = ROOT / ".local" / "sync_state.json"
 
     if not base_url or not api_key:
         print("LIFE_QUEST_URL and VERIFIER_API_KEY are required", file=sys.stderr)
@@ -255,15 +445,67 @@ def main() -> int:
         print("MULTICA_SYNC_SCRIPT not configured or missing", file=sys.stderr)
         return 2
 
-    board = fetch_board_summary(sync_script)
-    payload = build_payload(board)
-    result = push_sync(base_url, api_key, payload)
+    pending_outbox = read_outbox(outbox_path)
+    pending_events = list(pending_outbox.get("events", []))
+    if pending_outbox.get("syncPayload") or pending_events:
+        try:
+            flush_result = flush_outbox(base_url, api_key, outbox_path)
+            remaining = read_outbox(outbox_path)
+            pending_events = list(remaining.get("events", []))
+            if remaining.get("syncPayload"):
+                pending_events.extend(flush_result.get("pendingEvents", []))
+                save_outbox(remaining.get("syncPayload"), pending_events, outbox_path)
+                pending_events = list(read_outbox(outbox_path).get("events", []))
+        except Exception:
+            pending_outbox = read_outbox(outbox_path)
+            pending_events = list(pending_outbox.get("events", []))
+
+    try:
+        list_response = run_sync_command(sync_script, "list-projects")
+        board = run_sync_command(sync_script, "board-summary")
+        threads = read_t3_threads(
+            threads_dir=os.environ.get("T3_THREADS_DIR"),
+            state_json=os.environ.get("T3_STATE_JSON"),
+        )
+        payload = build_payload(board, list_response, threads)
+    except Exception as error:
+        _record_sync_result(False, sync_state_path)
+        print(f"failed to build sync payload: {error}", file=sys.stderr)
+        return 1
+
+    try:
+        result = push_sync(base_url, api_key, payload)
+    except Exception as error:
+        _record_sync_result(False, sync_state_path)
+        if is_transient_error(error):
+            save_outbox(payload, pending_events, outbox_path)
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "queued": True,
+                        "reason": "transient network error",
+                        "pendingEvents": len(pending_events) + 1,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            return 1
+        print(f"sync failed: {error}", file=sys.stderr)
+        return 1
+
+    _record_sync_result(True, sync_state_path)
+    if pending_events:
+        save_outbox(None, pending_events, outbox_path)
+    else:
+        outbox_path.unlink(missing_ok=True)
     print(
         json.dumps(
             {
                 "ok": True,
                 "syncedProjects": result.get("syncedProjects"),
                 "syncedFocusTasks": result.get("syncedFocusTasks"),
+                "flushedPendingEvents": len(pending_events),
                 "at": datetime.now(timezone.utc).isoformat(),
             },
             ensure_ascii=False,

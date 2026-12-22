@@ -1,9 +1,10 @@
+import { Link2 } from "lucide-react";
 import { useState, type FormEvent } from "react";
-import type { BootstrapResponse, Bucket, WishItem } from "../../shared/types";
-import { api } from "../api";
+import type { BootstrapResponse, Bucket, WishItem, WishType } from "../../shared/types";
+import { api, rest } from "../api";
 import { useApp } from "../store";
-import { parseAmount, parsePositiveInt, sortByOrder } from "../utils";
-import { Field, TextInput } from "./Field";
+import { parseAmount, parsePositiveInt, sortByOrder, yuan } from "../utils";
+import { Field, SegmentPicker, TextInput } from "./Field";
 import { Modal } from "./Modal";
 
 const defaultCoolingHours = (price: number) => (price >= 500 ? 168 : 72);
@@ -19,10 +20,35 @@ export function WishFormModal({ wish, onClose }: { wish?: WishItem; onClose: () 
   const [imageUrl, setImageUrl] = useState(wish?.imageUrl ?? "");
   const [productUrl, setProductUrl] = useState(wish?.productUrl ?? "");
   const [note, setNote] = useState(wish?.note ?? "");
+  const [wishType, setWishType] = useState<WishType>(wish?.wishType ?? "item");
+  const [linkInput, setLinkInput] = useState("");
+  const [parsing, setParsing] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const parsedPrice = parseAmount(price);
+
+  const parseLink = async () => {
+    const text = linkInput.trim();
+    if (!text || parsing) return;
+    setParsing(true);
+    setError(null);
+    try {
+      const result = await rest.parseWishLink(text);
+      if (result.title) setTitle(result.title);
+      if (typeof result.price === "number" && Number.isFinite(result.price)) {
+        setPrice(String(Math.round(result.price)));
+        if (!wish) setCoolingHours(String(defaultCoolingHours(Math.round(result.price))));
+      }
+      if (result.imageUrl) setImageUrl(result.imageUrl);
+      if (result.productUrl) setProductUrl(result.productUrl);
+      toast({ kind: "info", title: "已自动填充商品信息" });
+    } catch (err) {
+      notifyError(err, "链接解析失败，可手动填写");
+    } finally {
+      setParsing(false);
+    }
+  };
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
@@ -38,6 +64,7 @@ export function WishFormModal({ wish, onClose }: { wish?: WishItem; onClose: () 
     try {
       const body = {
         title: title.trim(),
+        wishType,
         price: priceValue,
         bucketId,
         shardsRequired: shards,
@@ -66,6 +93,42 @@ export function WishFormModal({ wish, onClose }: { wish?: WishItem; onClose: () 
   return (
     <Modal title={wish ? "编辑心愿" : "记一个想买的东西"} onClose={onClose}>
       <form onSubmit={submit} className="space-y-4">
+        <div className="flex items-center gap-2">
+          <span className="grid size-9 shrink-0 place-items-center rounded-xl bg-stone-100 text-stone-500 dark:bg-slate-700/70 dark:text-slate-300">
+            <Link2 size={16} aria-hidden />
+          </span>
+          <input
+            value={linkInput}
+            onChange={(event) => setLinkInput(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                void parseLink();
+              }
+            }}
+            placeholder="粘贴商品链接自动填充"
+            aria-label="粘贴商品链接自动填充"
+            className="input min-w-0 flex-1 py-2 text-sm"
+          />
+          <button
+            type="button"
+            onClick={() => void parseLink()}
+            disabled={parsing || !linkInput.trim()}
+            className="btn-soft h-9 min-h-9 shrink-0 px-3 text-xs"
+          >
+            {parsing ? "解析中…" : "解析"}
+          </button>
+        </div>
+        <Field label="心愿类型">
+          <SegmentPicker
+            value={wishType}
+            onChange={setWishType}
+            options={[
+              { value: "item", label: "实物商品" },
+              { value: "experience", label: "体验/休假" },
+            ]}
+          />
+        </Field>
         <Field label="想买什么">
           <TextInput
             autoFocus
@@ -105,7 +168,7 @@ export function WishFormModal({ wish, onClose }: { wish?: WishItem; onClose: () 
           <select value={bucketId} onChange={(event) => setBucketId(event.target.value)} className="input">
             {buckets.map((bucket: Bucket) => (
               <option key={bucket.id} value={bucket.id}>
-                {bucket.name} · ¥{bucket.balance}
+                {bucket.name} · {yuan(bucket.balance)}
               </option>
             ))}
           </select>

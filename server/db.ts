@@ -111,6 +111,7 @@ CREATE TABLE IF NOT EXISTS weight_logs (
 CREATE TABLE IF NOT EXISTS wishes (
   id TEXT PRIMARY KEY,
   title TEXT NOT NULL,
+  wish_type TEXT NOT NULL DEFAULT 'item',
   price INTEGER NOT NULL CHECK (price >= 0),
   bucket_id TEXT NOT NULL REFERENCES buckets(id),
   shards_required INTEGER NOT NULL DEFAULT 0 CHECK (shards_required >= 0),
@@ -122,12 +123,15 @@ CREATE TABLE IF NOT EXISTS wishes (
   status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'redeemed', 'resisted')),
   redeemed_at TEXT,
   resisted_at TEXT,
+  reflection_rating TEXT,
+  reflection_note TEXT NOT NULL DEFAULT '',
+  reflected_at TEXT,
   created_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS ledger (
   id TEXT PRIMARY KEY,
-  type TEXT NOT NULL CHECK (type IN ('checkin', 'checkin_undo', 'milestone', 'weekly_bonus', 'transfer', 'redeem', 'focus_task', 'revenue', 'escrow_release', 'overflow_shard')),
+  type TEXT NOT NULL CHECK (type IN ('checkin', 'checkin_undo', 'milestone', 'weekly_bonus', 'transfer', 'redeem', 'focus_task', 'revenue', 'revenue_refund', 'escrow_release', 'overflow_shard')),
   amount_delta INTEGER NOT NULL DEFAULT 0,
   shards_delta INTEGER NOT NULL DEFAULT 0,
   bucket_id TEXT REFERENCES buckets(id) ON DELETE SET NULL,
@@ -210,11 +214,26 @@ CREATE TABLE IF NOT EXISTS verification_audits (
 
 CREATE TABLE IF NOT EXISTS untracked_spends (
   id TEXT PRIMARY KEY,
+  external_id TEXT,
   amount INTEGER NOT NULL CHECK (amount >= 0),
   summary TEXT NOT NULL DEFAULT '',
   occurred_date TEXT NOT NULL,
   freeze_until TEXT NOT NULL,
   created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS revenue_events (
+  id TEXT PRIMARY KEY,
+  source TEXT NOT NULL,
+  external_id TEXT,
+  event_kind TEXT NOT NULL CHECK (event_kind IN ('revenue', 'refund')),
+  net_revenue INTEGER NOT NULL DEFAULT 0,
+  commission_rate REAL NOT NULL DEFAULT 0,
+  awarded_amount INTEGER NOT NULL DEFAULT 0,
+  bucket_id TEXT REFERENCES buckets(id) ON DELETE SET NULL,
+  summary TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  UNIQUE (source, event_kind, external_id)
 );
 `;
 
@@ -234,7 +253,7 @@ function migrateLedgerTypes(db: Db): void {
     .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ledger'")
     .get() as { sql: string | null } | undefined;
   const sql = row?.sql ?? '';
-  const requiredTypes = ['checkin', 'checkin_undo', 'milestone', 'weekly_bonus', 'transfer', 'redeem', 'focus_task', 'revenue', 'escrow_release', 'overflow_shard'];
+  const requiredTypes = ['checkin', 'checkin_undo', 'milestone', 'weekly_bonus', 'transfer', 'redeem', 'focus_task', 'revenue', 'revenue_refund', 'escrow_release', 'overflow_shard'];
   if (requiredTypes.every((type) => sql.includes(`'${type}'`))) return;
 
   db.transaction(() => {
@@ -242,7 +261,7 @@ function migrateLedgerTypes(db: Db): void {
     db.exec(`
       CREATE TABLE ledger_v2 (
         id TEXT PRIMARY KEY,
-        type TEXT NOT NULL CHECK (type IN ('checkin', 'checkin_undo', 'milestone', 'weekly_bonus', 'transfer', 'redeem', 'focus_task', 'revenue', 'escrow_release', 'overflow_shard')),
+        type TEXT NOT NULL CHECK (type IN ('checkin', 'checkin_undo', 'milestone', 'weekly_bonus', 'transfer', 'redeem', 'focus_task', 'revenue', 'revenue_refund', 'escrow_release', 'overflow_shard')),
         amount_delta INTEGER NOT NULL DEFAULT 0,
         shards_delta INTEGER NOT NULL DEFAULT 0,
         bucket_id TEXT REFERENCES buckets(id) ON DELETE SET NULL,
@@ -260,6 +279,80 @@ function migrateLedgerTypes(db: Db): void {
   })();
 }
 
+function migrateRevenueEventsSchema(db: Db): void {
+  const row = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'revenue_events'")
+    .get() as { sql: string | null } | undefined;
+  const sql = row?.sql ?? '';
+  if (sql && !sql.includes('UNIQUE (source, event_kind, external_id)')) {
+    db.transaction(() => {
+      db.exec('DROP TABLE IF EXISTS revenue_events_v3');
+      db.exec(`
+        CREATE TABLE revenue_events_v3 (
+          id TEXT PRIMARY KEY,
+          source TEXT NOT NULL,
+          external_id TEXT,
+          event_kind TEXT NOT NULL CHECK (event_kind IN ('revenue', 'refund')),
+          net_revenue INTEGER NOT NULL DEFAULT 0,
+          commission_rate REAL NOT NULL DEFAULT 0,
+          awarded_amount INTEGER NOT NULL DEFAULT 0,
+          bucket_id TEXT REFERENCES buckets(id) ON DELETE SET NULL,
+          summary TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL,
+          UNIQUE (source, event_kind, external_id)
+        );
+      `);
+      db.exec(`
+        INSERT INTO revenue_events_v3 (id, source, external_id, event_kind, net_revenue, commission_rate, awarded_amount, bucket_id, summary, created_at)
+        SELECT id, source, external_id, event_kind, net_revenue, commission_rate, awarded_amount, bucket_id, summary, created_at FROM revenue_events;
+      `);
+      db.exec('DROP TABLE revenue_events');
+      db.exec('ALTER TABLE revenue_events_v3 RENAME TO revenue_events');
+    })();
+  }
+  db.exec('DROP INDEX IF EXISTS idx_revenue_events_source_external');
+}
+
+function backfillLegacyLedgerRevenue(db: Db): void {
+  const legacyRows = db
+    .prepare(
+      `SELECT l.id, l.amount_delta, l.bucket_id, l.ref_id, l.summary, l.created_at
+       FROM ledger l
+       WHERE l.type = 'revenue'
+         AND l.amount_delta > 0
+         AND NOT EXISTS (
+           SELECT 1 FROM revenue_events r
+           WHERE r.id = l.ref_id OR (r.source = 'legacy' AND r.external_id = ('legacy:' || l.id))
+         )`,
+    )
+    .all() as Array<{
+      id: string;
+      amount_delta: number;
+      bucket_id: string | null;
+      ref_id: string | null;
+      summary: string;
+      created_at: string;
+    }>;
+  if (legacyRows.length === 0) return;
+  const insert = db.prepare(
+    "INSERT OR IGNORE INTO revenue_events (id, source, external_id, event_kind, net_revenue, commission_rate, awarded_amount, bucket_id, summary, created_at) VALUES (?, 'legacy', ?, 'revenue', ?, 0.12, ?, ?, ?, ?)",
+  );
+  db.transaction(() => {
+    for (const row of legacyRows) {
+      const estimatedGross = Math.round(row.amount_delta / 0.12);
+      insert.run(
+        row.ref_id || `legacy-rev-${row.id}`,
+        `legacy:${row.id}`,
+        estimatedGross,
+        row.amount_delta,
+        row.bucket_id,
+        row.summary,
+        row.created_at,
+      );
+    }
+  })();
+}
+
 export function migrate(db: Db): void {
   db.exec(SCHEMA_SQL);
   ensureColumn(db, 'milestones', 'review_status', "review_status TEXT NOT NULL DEFAULT 'idle'");
@@ -273,7 +366,14 @@ export function migrate(db: Db): void {
   ensureColumn(db, 'weight_logs', 'verification_status', "verification_status TEXT NOT NULL DEFAULT 'verified'");
   ensureColumn(db, 'weight_logs', 'review_note', "review_note TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'weight_logs', 'verified_at', 'verified_at TEXT');
+  ensureColumn(db, 'wishes', 'wish_type', "wish_type TEXT NOT NULL DEFAULT 'item'");
+  ensureColumn(db, 'wishes', 'reflection_rating', 'reflection_rating TEXT');
+  ensureColumn(db, 'wishes', 'reflection_note', "reflection_note TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, 'wishes', 'reflected_at', 'reflected_at TEXT');
+  ensureColumn(db, 'untracked_spends', 'external_id', 'external_id TEXT');
   migrateLedgerTypes(db);
+  migrateRevenueEventsSchema(db);
+  backfillLegacyLedgerRevenue(db);
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_checkins_action_date ON checkins (action_id, checkin_date);
     CREATE INDEX IF NOT EXISTS idx_checkins_date ON checkins (checkin_date);
@@ -287,6 +387,9 @@ export function migrate(db: Db): void {
     CREATE INDEX IF NOT EXISTS idx_escrow_unreleased ON escrow_rewards (released_at, release_at);
     CREATE INDEX IF NOT EXISTS idx_verification_audits_target ON verification_audits (target_type, target_id);
     CREATE INDEX IF NOT EXISTS idx_untracked_spends_created ON untracked_spends (created_at);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_untracked_spends_external ON untracked_spends (external_id) WHERE external_id IS NOT NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_revenue_events_source_kind_external ON revenue_events (source, event_kind, external_id) WHERE external_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_revenue_events_created ON revenue_events (created_at);
   `);
 }
 

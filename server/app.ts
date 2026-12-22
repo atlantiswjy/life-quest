@@ -46,6 +46,8 @@ import {
   logWeight,
   recordCheckin,
   recordRevenue,
+  refundRevenue,
+  reflectWish,
   redeemWish,
   rejectFocusTask,
   rejectMilestone,
@@ -63,6 +65,12 @@ import {
   updateMilestone,
   updateWish,
 } from './game.js';
+import {
+  parseWishLink,
+  type LinkParserOptions,
+  type WishLinkFetcher,
+  type WishLinkLookup,
+} from './link-parser.js';
 
 export interface CreateAppOptions {
   db?: Db;
@@ -78,11 +86,17 @@ export interface CreateAppOptions {
   staticDir?: string | null;
   serveStatic?: boolean;
   verifierApiKey?: string;
+  wishLinkFetcher?: WishLinkFetcher;
+  wishLinkLookup?: WishLinkLookup;
+  escrowTimerMs?: number | false | null;
+  escrowReleaseIntervalMs?: number | false | null;
 }
 
 const colorSchema = z.enum(['amber', 'indigo', 'emerald', 'rose', 'sky', 'violet']);
 const goalCategorySchema = z.enum(['weight', 'project', 'habit']);
 const goalStatusSchema = z.enum(['active', 'completed', 'archived']);
+const wishTypeSchema = z.enum(['item', 'experience']);
+const reflectionRatingSchema = z.enum(['worth_it', 'meh', 'regret']);
 
 const loginSchema = z.object({
   password: z.string().min(1).max(200),
@@ -190,6 +204,7 @@ const optionalHttpUrl = z
 
 const createWishSchema = z.object({
   title: z.string().trim().min(1).max(200),
+  wishType: wishTypeSchema.optional(),
   price: z.number().int().min(0).max(100_000_000),
   bucketId: z.string().min(1),
   shardsRequired: z.number().int().min(0).max(10_000).optional(),
@@ -201,6 +216,7 @@ const createWishSchema = z.object({
 
 const updateWishSchema = z.object({
   title: z.string().trim().min(1).max(200).optional(),
+  wishType: wishTypeSchema.optional(),
   price: z.number().int().min(0).max(100_000_000).optional(),
   bucketId: z.string().min(1).optional(),
   shardsRequired: z.number().int().min(0).max(10_000).optional(),
@@ -209,6 +225,15 @@ const updateWishSchema = z.object({
   imageUrl: optionalHttpUrl,
   productUrl: optionalHttpUrl,
   note: z.string().max(2000).optional(),
+});
+
+const reflectWishSchema = z.object({
+  rating: reflectionRatingSchema,
+  note: z.string().max(2000).optional(),
+});
+
+const parseLinkSchema = z.object({
+  textOrUrl: z.string().trim().min(1).max(8000),
 });
 
 const submitSchema = z.object({
@@ -247,12 +272,21 @@ const focusTaskApproveSchema = evidenceApproveSchema.extend({
 });
 
 const revenueSchema = z.object({
+  externalId: z.string().trim().max(200).nullable().optional(),
   source: z.string().trim().min(1).max(200),
   netRevenue: z.number().int().min(0).max(1_000_000_000_000),
   commissionRate: z.number().finite().min(0.05).max(0.3).optional(),
   bucketId: z.string().min(1).nullable().optional(),
   summary: z.string().max(2000).optional(),
   evidenceHash: z.string().trim().max(256).optional(),
+  verifiedBy: z.string().trim().max(200).optional(),
+});
+
+const revenueRefundSchema = z.object({
+  externalId: z.string().trim().min(1).max(200),
+  source: z.string().trim().min(1).max(200),
+  refundAmount: z.number().int().positive().max(1_000_000_000_000),
+  reason: z.string().max(2000).optional(),
   verifiedBy: z.string().trim().max(200).optional(),
 });
 
@@ -292,11 +326,14 @@ const syncProjectsSchema = z.object({
   projects: z.array(syncProjectSchema).max(500),
   focusTasks: z.array(syncFocusTaskSchema).max(100).optional(),
   replaceFocusTasks: z.boolean().optional(),
+  syncSource: z.string().trim().max(200).optional(),
 });
 
 const verifierWishSchema = z.object({
-  title: z.string().trim().min(1).max(200),
-  price: z.number().int().min(0).max(100_000_000),
+  title: z.string().trim().min(1).max(200).optional(),
+  textOrUrl: z.string().trim().max(8000).optional(),
+  wishType: wishTypeSchema.optional(),
+  price: z.number().int().min(0).max(100_000_000).optional(),
   bucketId: z.string().min(1).nullable().optional(),
   shardsRequired: z.number().int().min(0).max(10_000).optional(),
   coolingHours: z.number().int().min(0).max(24 * 365).optional(),
@@ -306,6 +343,7 @@ const verifierWishSchema = z.object({
 });
 
 const untrackedSpendSchema = z.object({
+  externalId: z.string().trim().max(200).nullable().optional(),
   amount: z.number().int().min(0).max(1_000_000_000),
   summary: z.string().trim().min(1).max(2000),
   occurredDate: z.string().optional(),
@@ -378,6 +416,36 @@ export function createApp(options: CreateAppOptions = {}): Express {
   app.locals.authRequired = authRequired;
   app.locals.loginRateLimiter = rateLimiter;
   app.locals.verifierEnabled = verifierEnabled;
+
+  const linkParserOptions: LinkParserOptions = {
+    fetcher: options.wishLinkFetcher,
+    lookup: options.wishLinkLookup,
+  };
+
+  const configuredEscrowTimer =
+    options.escrowTimerMs !== undefined ? options.escrowTimerMs : options.escrowReleaseIntervalMs;
+  const escrowTimerMs = configuredEscrowTimer === undefined ? 5 * 60_000 : configuredEscrowTimer;
+  let escrowTimer: ReturnType<typeof setInterval> | null = null;
+  if (escrowTimerMs !== false && escrowTimerMs !== null && escrowTimerMs > 0) {
+    escrowTimer = setInterval(() => {
+      try {
+        if (!db.open) return;
+        releaseMatureEscrow(db, now(), authRequired, verifierEnabled);
+      } catch (error) {
+        if (db.open) {
+          console.error('[life-quest] Background escrow release failed:', error);
+        }
+      }
+    }, escrowTimerMs);
+    escrowTimer.unref();
+  }
+  app.locals.escrowTimer = escrowTimer;
+  app.locals.stopEscrowTimer = () => {
+    if (escrowTimer) {
+      clearInterval(escrowTimer);
+      escrowTimer = null;
+    }
+  };
 
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -573,14 +641,32 @@ export function createApp(options: CreateAppOptions = {}): Express {
     res.json(recordRevenue(db, body, now(), authRequired, verifierEnabled));
   });
 
+  app.post('/api/verifier/revenue/refund', (req, res) => {
+    const body = revenueRefundSchema.parse(req.body ?? {});
+    res.json(refundRevenue(db, body, now(), authRequired, verifierEnabled));
+  });
+
   app.post('/api/verifier/sync-projects', (req, res) => {
     const body = syncProjectsSchema.parse(req.body ?? {});
     res.json(syncProjects(db, body, now(), authRequired, verifierEnabled));
   });
 
-  app.post('/api/verifier/wishes', (req, res) => {
-    const body = verifierWishSchema.parse(req.body ?? {});
-    res.json(createVerifierWish(db, body, now(), authRequired, verifierEnabled));
+  app.post('/api/verifier/wishes', async (req, res, next) => {
+    try {
+      const body = verifierWishSchema.parse(req.body ?? {});
+      res.json(
+        await createVerifierWish(
+          db,
+          body,
+          now(),
+          authRequired,
+          verifierEnabled,
+          linkParserOptions,
+        ),
+      );
+    } catch (error) {
+      next(error);
+    }
   });
 
   app.post('/api/verifier/audit/untracked-spend', (req, res) => {
@@ -720,9 +806,23 @@ export function createApp(options: CreateAppOptions = {}): Express {
     res.json(createWish(db, body, now(), authRequired, verifierEnabled));
   });
 
+  app.post('/api/wishes/parse-link', async (req, res, next) => {
+    try {
+      const body = parseLinkSchema.parse(req.body ?? {});
+      res.json(await parseWishLink(body.textOrUrl, linkParserOptions));
+    } catch (error) {
+      next(error);
+    }
+  });
+
   app.patch('/api/wishes/:id', (req, res) => {
     const body = updateWishSchema.parse(req.body ?? {});
     res.json(updateWish(db, String(req.params.id), body, now(), authRequired, verifierEnabled));
+  });
+
+  app.post('/api/wishes/:id/reflect', (req, res) => {
+    const body = reflectWishSchema.parse(req.body ?? {});
+    res.json(reflectWish(db, String(req.params.id), body, now(), authRequired, verifierEnabled));
   });
 
   app.post('/api/wishes/:id/redeem', (req, res) => {

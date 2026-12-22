@@ -2,6 +2,7 @@ import { Archive, ArchiveRestore, ChevronDown, ChevronUp, Download, KeyRound, Lo
 import { useEffect, useState, type FormEvent } from "react";
 import type { ActionItem, Bucket, LedgerEntry, LedgerType } from "../../shared/types";
 import { api, ApiError, authApi, exportApi } from "../api";
+import { clearQueue } from "../offlineQueue";
 import { useApp } from "../store";
 import { bucketColorClass, bucketName, BucketIcon, cn, formatDateTimeLabel, sortByOrder, yuan } from "../utils";
 import { ActionFormModal } from "./ActionFormModal";
@@ -113,6 +114,7 @@ export function SettingsDrawer({ onClose }: { onClose: () => void }) {
     setLoggingOut(true);
     try {
       await authApi.logout();
+      clearQueue();
       setAuth({ authRequired: auth.authRequired, authenticated: false });
       onClose();
     } catch (error) {
@@ -355,6 +357,7 @@ function LedgerIcon({ type }: { type: LedgerType }) {
     redeem: "bg-stone-200 text-stone-600 dark:bg-slate-700 dark:text-slate-300",
     focus_task: "bg-indigo-100 text-indigo-600 dark:bg-indigo-500/15 dark:text-indigo-300",
     revenue: "bg-teal-100 text-teal-600 dark:bg-teal-500/15 dark:text-teal-300",
+    revenue_refund: "bg-rose-100 text-rose-600 dark:bg-rose-500/15 dark:text-rose-300",
     escrow_release: "bg-amber-100 text-amber-700 dark:bg-amber-400/15 dark:text-amber-300",
     overflow_shard: "bg-violet-100 text-violet-700 dark:bg-violet-500/20 dark:text-violet-300",
   };
@@ -367,6 +370,7 @@ function LedgerIcon({ type }: { type: LedgerType }) {
     redeem: "兑换",
     focus_task: "重点",
     revenue: "营收",
+    revenue_refund: "营收退款冲正",
     escrow_release: "解冻",
     overflow_shard: "超额",
   };

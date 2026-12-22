@@ -18,10 +18,11 @@ import type {
   RadarProject,
   WishItem,
 } from '../shared/types.js';
-import { openDatabase, seedDefaults, type Db } from './db.js';
+import { migrate, openDatabase, seedDefaults, type Db } from './db.js';
 import { createApp, type CreateAppOptions } from './app.js';
 import { hashPassword, LoginRateLimiter, sha256Hex } from './auth.js';
 import { getBootstrap, recordCheckin, undoCheckin } from './game.js';
+import { parseWishLink } from './link-parser.js';
 import { applyProfile } from './seed-profile.js';
 
 const TEST_PASSWORD = 'correct-horse-battery';
@@ -2888,6 +2889,1163 @@ describe('v2 adversarial review regressions', () => {
       expect(overwriteVerified.body.error).toBe('WEIGHT_LOG_VERIFIED');
     } finally {
       vctx.db.close();
+    }
+  });
+});
+
+describe('v3 migration, idempotency, outcomes, recovery and safe link parsing', () => {
+  it('migrates a v2 database to v3 in place without losing data and enforces new unique constraints', () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'life-quest-v2-'));
+    const dbPath = path.join(tempDir, 'life-quest.db');
+    try {
+      const legacy = new Database(dbPath);
+      legacy.exec(`
+        CREATE TABLE buckets (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          icon TEXT NOT NULL DEFAULT 'wallet',
+          color TEXT NOT NULL DEFAULT 'amber',
+          balance INTEGER NOT NULL DEFAULT 0 CHECK (balance >= 0),
+          is_default INTEGER NOT NULL DEFAULT 0,
+          sort_order INTEGER NOT NULL DEFAULT 0,
+          archived INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL
+        );
+        CREATE TABLE wishes (
+          id TEXT PRIMARY KEY,
+          title TEXT NOT NULL,
+          price INTEGER NOT NULL CHECK (price >= 0),
+          bucket_id TEXT NOT NULL REFERENCES buckets(id),
+          shards_required INTEGER NOT NULL DEFAULT 0 CHECK (shards_required >= 0),
+          cooling_hours INTEGER NOT NULL CHECK (cooling_hours >= 0),
+          cooling_until TEXT NOT NULL,
+          image_url TEXT NOT NULL DEFAULT '',
+          product_url TEXT NOT NULL DEFAULT '',
+          note TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'redeemed', 'resisted')),
+          redeemed_at TEXT,
+          resisted_at TEXT,
+          created_at TEXT NOT NULL
+        );
+        CREATE TABLE ledger (
+          id TEXT PRIMARY KEY,
+          type TEXT NOT NULL CHECK (type IN ('checkin', 'checkin_undo', 'milestone', 'weekly_bonus', 'transfer', 'redeem', 'focus_task', 'revenue', 'escrow_release', 'overflow_shard')),
+          amount_delta INTEGER NOT NULL DEFAULT 0,
+          shards_delta INTEGER NOT NULL DEFAULT 0,
+          bucket_id TEXT REFERENCES buckets(id) ON DELETE SET NULL,
+          ref_id TEXT,
+          summary TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        CREATE TABLE untracked_spends (
+          id TEXT PRIMARY KEY,
+          amount INTEGER NOT NULL CHECK (amount >= 0),
+          summary TEXT NOT NULL DEFAULT '',
+          occurred_date TEXT NOT NULL,
+          freeze_until TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+      `);
+      legacy
+        .prepare(
+          "INSERT INTO buckets (id, name, icon, color, balance, is_default, sort_order, archived, created_at) VALUES ('general', '综合额度', 'wallet', 'amber', 20, 1, 0, 0, '2026-02-01T00:00:00.000Z')",
+        )
+        .run();
+      legacy
+        .prepare(
+          "INSERT INTO wishes (id, title, price, bucket_id, shards_required, cooling_hours, cooling_until, image_url, product_url, note, status, redeemed_at, resisted_at, created_at) VALUES ('wish-legacy', '旧心愿', 20, 'general', 0, 0, '2026-02-15T00:00:00.000Z', '', '', '旧备注', 'redeemed', '2026-02-16T00:00:00.000Z', NULL, '2026-02-15T00:00:00.000Z')",
+        )
+        .run();
+      legacy
+        .prepare(
+          "INSERT INTO ledger (id, type, amount_delta, shards_delta, bucket_id, ref_id, summary, created_at) VALUES ('led-legacy', 'checkin', 20, 0, 'general', 'ref-legacy', '旧打卡', '2026-02-15T00:00:00.000Z')",
+        )
+        .run();
+      legacy
+        .prepare(
+          "INSERT INTO untracked_spends (id, amount, summary, occurred_date, freeze_until, created_at) VALUES ('spend-legacy', 30, '旧支出', '2026-02-15', '2026-02-18T00:00:00.000Z', '2026-02-15T00:00:00.000Z')",
+        )
+        .run();
+      legacy.close();
+
+      const db = openDatabase(dbPath, { seed: false });
+      let wishColumnCount = 0;
+      try {
+        const wishColumns = (
+          db.prepare('PRAGMA table_info(wishes)').all() as Array<{ name: string }>
+        ).map((row) => row.name);
+        wishColumnCount = wishColumns.length;
+        expect(wishColumns).toEqual(
+          expect.arrayContaining([
+            'wish_type',
+            'reflection_rating',
+            'reflection_note',
+            'reflected_at',
+          ]),
+        );
+        const spendColumns = (
+          db.prepare('PRAGMA table_info(untracked_spends)').all() as Array<{ name: string }>
+        ).map((row) => row.name);
+        expect(spendColumns).toContain('external_id');
+        expect(
+          db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'revenue_events'").get(),
+        ).toBeTruthy();
+
+        const legacyWish = db.prepare("SELECT * FROM wishes WHERE id = 'wish-legacy'").get() as {
+          wish_type: string;
+          reflection_rating: string | null;
+          reflection_note: string;
+          reflected_at: string | null;
+        };
+        expect(legacyWish).toMatchObject({
+          wish_type: 'item',
+          reflection_rating: null,
+          reflection_note: '',
+          reflected_at: null,
+        });
+
+        db.prepare(
+          "INSERT INTO ledger (id, type, amount_delta, shards_delta, bucket_id, ref_id, summary, created_at) VALUES ('led-refund', 'revenue_refund', -10, 0, 'general', 'ref-refund', '退款冲回', '2026-02-17T00:00:00.000Z')",
+        ).run();
+        expect(
+          (
+            db.prepare('SELECT COUNT(*) AS count FROM ledger').get() as { count: number }
+          ).count,
+        ).toBe(2);
+
+        const insertRevenueEvent = db.prepare(
+          'INSERT INTO revenue_events (id, source, external_id, event_kind, net_revenue, commission_rate, awarded_amount, bucket_id, summary, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        );
+        insertRevenueEvent.run(
+          'rev-1',
+          'shop',
+          'ext-1',
+          'revenue',
+          100,
+          0.12,
+          12,
+          'general',
+          '营收',
+          '2026-02-15T00:00:00.000Z',
+        );
+        expect(() =>
+          insertRevenueEvent.run(
+            'rev-2',
+            'shop',
+            'ext-1',
+            'revenue',
+            100,
+            0.12,
+            12,
+            'general',
+            '重复营收',
+            '2026-02-15T00:00:00.000Z',
+          ),
+        ).toThrow();
+        insertRevenueEvent.run(
+          'rev-3',
+          'shop',
+          null,
+          'revenue',
+          50,
+          0.12,
+          6,
+          'general',
+          '无外部 ID 1',
+          '2026-02-15T00:00:00.000Z',
+        );
+        insertRevenueEvent.run(
+          'rev-4',
+          'shop',
+          null,
+          'revenue',
+          50,
+          0.12,
+          6,
+          'general',
+          '无外部 ID 2',
+          '2026-02-15T00:00:00.000Z',
+        );
+
+        const insertSpend = db.prepare(
+          'INSERT INTO untracked_spends (id, external_id, amount, summary, occurred_date, freeze_until, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        );
+        insertSpend.run(
+          'spend-ext-1',
+          'spend-ext',
+          10,
+          '外部支出',
+          '2026-02-15',
+          '2026-02-18T00:00:00.000Z',
+          '2026-02-15T00:00:00.000Z',
+        );
+        expect(() =>
+          insertSpend.run(
+            'spend-ext-2',
+            'spend-ext',
+            10,
+            '重复外部支出',
+            '2026-02-15',
+            '2026-02-18T00:00:00.000Z',
+            '2026-02-15T00:00:00.000Z',
+          ),
+        ).toThrow();
+        insertSpend.run(
+          'spend-null-1',
+          null,
+          11,
+          '无外部 ID 1',
+          '2026-02-15',
+          '2026-02-18T00:00:00.000Z',
+          '2026-02-15T00:00:00.000Z',
+        );
+        insertSpend.run(
+          'spend-null-2',
+          null,
+          12,
+          '无外部 ID 2',
+          '2026-02-15',
+          '2026-02-18T00:00:00.000Z',
+          '2026-02-15T00:00:00.000Z',
+        );
+
+        const bootstrap = getBootstrap(db, false, new Date(BASE_CLOCK));
+        const mappedWish = bootstrap.wishes.find((item) => item.id === 'wish-legacy')!;
+        expect(mappedWish).toMatchObject({
+          wishType: 'item',
+          reflectionRating: null,
+          reflectionNote: '',
+          reflectedAt: null,
+        });
+        expect(
+          bootstrap.untrackedSpends.find((item) => item.id === 'spend-legacy')!.externalId,
+        ).toBeNull();
+        expect(bootstrap.stats.realOutcomes).toEqual({
+          monthlyGrossRevenue: 0,
+          monthlyDeliveries: 0,
+          weightDeltaKg: null,
+        });
+      } finally {
+        db.close();
+      }
+
+      const reopened = openDatabase(dbPath, { seed: false });
+      try {
+        const columnsAfter = (
+          reopened.prepare('PRAGMA table_info(wishes)').all() as Array<{ name: string }>
+        ).length;
+        expect(columnsAfter).toBe(wishColumnCount);
+        expect(
+          (
+            reopened.prepare("SELECT COUNT(*) AS count FROM ledger WHERE type = 'revenue_refund'").get() as {
+              count: number;
+            }
+          ).count,
+        ).toBe(1);
+        expect(
+          (
+            reopened.prepare("SELECT COUNT(*) AS count FROM wishes WHERE id = 'wish-legacy'").get() as {
+              count: number;
+            }
+          ).count,
+        ).toBe(1);
+      } finally {
+        reopened.close();
+      }
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('deduplicates revenue, reverses refunds safely without negative balances, and deduplicates untracked spends', async () => {
+    const vctx = createTestContext({ verifierApiKey: VERIFIER_KEY });
+    try {
+      const vapi = verifierApi(vctx);
+
+      const rev1 = await vapi.post('/api/verifier/revenue').send({
+        externalId: 'order-100',
+        source: 'shop',
+        netRevenue: 1000,
+        commissionRate: 0.12,
+        bucketId: 'tech',
+      });
+      expect(rev1.status).toBe(200);
+      expect(rev1.body).toMatchObject({ ok: true, duplicate: false, awardedAmount: 120 });
+      let bs = rev1.body.bootstrap as BootstrapResponse;
+      expect(bs.buckets.find((bucket) => bucket.id === 'tech')!.balance).toBe(120);
+      expect(bs.stats.realOutcomes.monthlyGrossRevenue).toBe(1000);
+
+      const revDup = await vapi.post('/api/verifier/revenue').send({
+        externalId: 'order-100',
+        source: 'shop',
+        netRevenue: 1000,
+        commissionRate: 0.12,
+        bucketId: 'tech',
+      });
+      expect(revDup.status).toBe(200);
+      expect(revDup.body).toMatchObject({ ok: true, duplicate: true, awardedAmount: 0 });
+      bs = revDup.body.bootstrap as BootstrapResponse;
+      expect(bs.buckets.find((bucket) => bucket.id === 'tech')!.balance).toBe(120);
+      expect(
+        (
+          vctx.db
+            .prepare("SELECT COUNT(*) AS count FROM revenue_events WHERE event_kind = 'revenue'")
+            .get() as { count: number }
+        ).count,
+      ).toBe(1);
+      expect(
+        (
+          vctx.db.prepare("SELECT COUNT(*) AS count FROM ledger WHERE type = 'revenue'").get() as {
+            count: number;
+          }
+        ).count,
+      ).toBe(1);
+
+      const ref1 = await vapi.post('/api/verifier/revenue/refund').send({
+        externalId: 'refund-100',
+        source: 'shop',
+        refundAmount: 50,
+        reason: 'partial refund',
+        verifiedBy: 'verifier-1',
+      });
+      expect(ref1.status).toBe(200);
+      expect(ref1.body).toMatchObject({ ok: true, duplicate: false, reversedAmount: 50 });
+      bs = ref1.body.bootstrap as BootstrapResponse;
+      expect(bs.buckets.find((bucket) => bucket.id === 'tech')!.balance).toBe(70);
+      expect(bs.stats.realOutcomes.monthlyGrossRevenue).toBe(950);
+      expect(bs.stats.monthlyBudget.revenueEarned).toBe(70);
+      expect(bs.recentLedger[0]).toMatchObject({
+        type: 'revenue_refund',
+        amountDelta: -50,
+        bucketId: 'tech',
+      });
+
+      const refDup = await vapi.post('/api/verifier/revenue/refund').send({
+        externalId: 'refund-100',
+        source: 'shop',
+        refundAmount: 50,
+      });
+      expect(refDup.status).toBe(200);
+      expect(refDup.body).toMatchObject({ ok: true, duplicate: true, reversedAmount: 0 });
+      expect(
+        (refDup.body.bootstrap as BootstrapResponse).buckets.find((bucket) => bucket.id === 'tech')!
+          .balance,
+      ).toBe(70);
+      expect(
+        (
+          vctx.db
+            .prepare("SELECT COUNT(*) AS count FROM revenue_events WHERE event_kind = 'refund'")
+            .get() as { count: number }
+        ).count,
+      ).toBe(1);
+
+      const ref2 = await vapi.post('/api/verifier/revenue/refund').send({
+        externalId: 'refund-101',
+        source: 'shop',
+        refundAmount: 1000,
+      });
+      expect(ref2.status).toBe(200);
+      expect(ref2.body).toMatchObject({ ok: true, duplicate: false, reversedAmount: 70 });
+      bs = ref2.body.bootstrap as BootstrapResponse;
+      expect(bs.buckets.find((bucket) => bucket.id === 'tech')!.balance).toBe(0);
+      expect(bs.stats.realOutcomes.monthlyGrossRevenue).toBe(0);
+      expect(bs.stats.monthlyBudget.revenueEarned).toBe(0);
+
+      const badRefund = await vapi.post('/api/verifier/revenue/refund').send({
+        externalId: 'refund-bad',
+        source: 'shop',
+        refundAmount: 0,
+      });
+      expect(badRefund.status).toBe(400);
+
+      // Without externalId, revenue is not deduplicated and multiple NULL external ids are allowed.
+      const adhoc1 = await vapi
+        .post('/api/verifier/revenue')
+        .send({ source: 'adhoc', netRevenue: 100, commissionRate: 0.12 });
+      const adhoc2 = await vapi
+        .post('/api/verifier/revenue')
+        .send({ source: 'adhoc', netRevenue: 100, commissionRate: 0.12 });
+      expect(adhoc1.status).toBe(200);
+      expect(adhoc2.status).toBe(200);
+      expect(adhoc1.body).toMatchObject({ ok: true, duplicate: false, awardedAmount: 12 });
+      expect(adhoc2.body).toMatchObject({ ok: true, duplicate: false, awardedAmount: 12 });
+      expect(
+        (
+          vctx.db
+            .prepare("SELECT COUNT(*) AS count FROM revenue_events WHERE source = 'adhoc' AND external_id IS NULL")
+            .get() as { count: number }
+        ).count,
+      ).toBe(2);
+
+      const spend1 = await vapi.post('/api/verifier/audit/untracked-spend').send({
+        externalId: 'spend-1',
+        amount: 88,
+        summary: '现金咖啡',
+      });
+      expect(spend1.status).toBe(200);
+      expect(spend1.body).toMatchObject({
+        ok: true,
+        duplicate: false,
+        record: { externalId: 'spend-1', amount: 88 },
+      });
+      const firstFreeze = spend1.body.record.freezeUntil as string;
+      expect(firstFreeze).toBe('2026-03-05T04:00:00.000Z');
+
+      vctx.advanceHours(10);
+      const spendDup = await vapi.post('/api/verifier/audit/untracked-spend').send({
+        externalId: 'spend-1',
+        amount: 999,
+        summary: '重复推送',
+      });
+      expect(spendDup.status).toBe(200);
+      expect(spendDup.body).toMatchObject({
+        ok: true,
+        duplicate: true,
+        record: { id: spend1.body.record.id, amount: 88, summary: '现金咖啡' },
+      });
+      expect(spendDup.body.record.freezeUntil).toBe(firstFreeze);
+      expect(spendDup.body.bootstrap.stats.redemptionFreezeUntil).toBe(firstFreeze);
+      expect(spendDup.body.bootstrap.untrackedSpends).toHaveLength(1);
+      expect(
+        (
+          vctx.db
+            .prepare("SELECT COUNT(*) AS count FROM verification_audits WHERE target_type = 'untracked_spend'")
+            .get() as { count: number }
+        ).count,
+      ).toBe(1);
+    } finally {
+      vctx.db.close();
+    }
+  });
+
+  it('supports wishType, reflections on redeemed wishes, and 30-day pending reflection summary', async () => {
+    const ctx = createTestContext();
+    try {
+      const cookie = await login(ctx);
+      const api = authed(ctx, cookie);
+
+      const defaultWish = await api
+        .post('/api/wishes')
+        .send({ title: '默认心愿', price: 10, bucketId: 'general', coolingHours: 0 });
+      expect(defaultWish.status).toBe(200);
+      expect(defaultWish.body.wish.wishType).toBe('item');
+
+      const invalidType = await api
+        .post('/api/wishes')
+        .send({ title: '非法类型', wishType: 'service', price: 10, bucketId: 'general' });
+      expect(invalidType.status).toBe(400);
+
+      const created = await api.post('/api/wishes').send({
+        title: '露营椅',
+        wishType: 'experience',
+        price: 30,
+        bucketId: 'general',
+        coolingHours: 0,
+      });
+      expect(created.status).toBe(200);
+      expect(created.body.wish).toMatchObject({
+        wishType: 'experience',
+        reflectionRating: null,
+        reflectionNote: '',
+        reflectedAt: null,
+      });
+      const wishId = created.body.wish.id as string;
+
+      const patched = await api.patch(`/api/wishes/${wishId}`).send({ wishType: 'item' });
+      expect(patched.status).toBe(200);
+      expect(patched.body.wish.wishType).toBe('item');
+      const patchedBack = await api
+        .patch(`/api/wishes/${wishId}`)
+        .send({ wishType: 'experience' });
+      expect(patchedBack.body.wish.wishType).toBe('experience');
+
+      const pendingReflect = await api
+        .post(`/api/wishes/${wishId}/reflect`)
+        .send({ rating: 'worth_it' });
+      expect(pendingReflect.status).toBe(409);
+      expect(pendingReflect.body.error).toBe('WISH_NOT_REDEEMED');
+
+      await earnGeneral45(api);
+      const redeemed = await api.post(`/api/wishes/${wishId}/redeem`).send({});
+      expect(redeemed.status).toBe(200);
+
+      const reflected = await api
+        .post(`/api/wishes/${wishId}/reflect`)
+        .send({ rating: 'worth_it', note: '很值' });
+      expect(reflected.status).toBe(200);
+      expect(reflected.body.wish).toMatchObject({
+        status: 'redeemed',
+        reflectionRating: 'worth_it',
+        reflectionNote: '很值',
+        reflectedAt: ctx.getNow().toISOString(),
+      });
+      expect(reflected.body.bootstrap.stats.reflectionSummary).toEqual({
+        totalReflected: 1,
+        worthItCount: 1,
+        mehCount: 0,
+        regretCount: 0,
+        worthItRatePct: 100,
+        pendingReflectionCount: 0,
+      });
+
+      const badRating = await api
+        .post(`/api/wishes/${wishId}/reflect`)
+        .send({ rating: 'amazing' });
+      expect(badRating.status).toBe(400);
+
+      ctx.advanceDays(1);
+      await earnGeneral45(api);
+      const second = await api.post('/api/wishes').send({
+        title: '咖啡机',
+        wishType: 'item',
+        price: 20,
+        bucketId: 'general',
+        coolingHours: 0,
+      });
+      expect(second.status).toBe(200);
+      const secondId = second.body.wish.id as string;
+      expect((await api.post(`/api/wishes/${secondId}/redeem`).send({})).status).toBe(200);
+
+      ctx.advanceDays(30);
+      const freshApi = authed(ctx, await login(ctx));
+      let bs = (await freshApi.get('/api/bootstrap')).body as BootstrapResponse;
+      expect(bs.stats.reflectionSummary).toEqual({
+        totalReflected: 1,
+        worthItCount: 1,
+        mehCount: 0,
+        regretCount: 0,
+        worthItRatePct: 100,
+        pendingReflectionCount: 1,
+      });
+
+      const secondReflect = await freshApi
+        .post(`/api/wishes/${secondId}/reflect`)
+        .send({ rating: 'meh', note: '一般' });
+      expect(secondReflect.status).toBe(200);
+      bs = secondReflect.body.bootstrap as BootstrapResponse;
+      expect(bs.stats.reflectionSummary).toEqual({
+        totalReflected: 2,
+        worthItCount: 1,
+        mehCount: 1,
+        regretCount: 0,
+        worthItRatePct: 50,
+        pendingReflectionCount: 0,
+      });
+
+      const secondRegret = await freshApi
+        .post(`/api/wishes/${secondId}/reflect`)
+        .send({ rating: 'regret' });
+      expect(secondRegret.status).toBe(200);
+      expect(secondRegret.body.bootstrap.stats.reflectionSummary).toEqual({
+        totalReflected: 2,
+        worthItCount: 1,
+        mehCount: 0,
+        regretCount: 1,
+        worthItRatePct: 50,
+        pendingReflectionCount: 0,
+      });
+    } finally {
+      ctx.db.close();
+    }
+  });
+
+  it('computes real outcomes from verified revenue, completed deliveries and verified weight logs', async () => {
+    const vctx = createTestContext({ verifierApiKey: VERIFIER_KEY });
+    try {
+      const vapi = verifierApi(vctx);
+      const cookie = await login(vctx);
+      const player = authed(vctx, cookie);
+
+      let bs = (await player.get('/api/bootstrap')).body as BootstrapResponse;
+      expect(bs.stats.realOutcomes).toEqual({
+        monthlyGrossRevenue: 0,
+        monthlyDeliveries: 0,
+        weightDeltaKg: null,
+      });
+
+      const goalRes = await player.post('/api/goals').send({
+        title: '交付目标',
+        category: 'project',
+        milestones: [{ title: '上线', rewardAmount: 100 }],
+      });
+      expect(goalRes.status).toBe(200);
+      const milestoneId = goalRes.body.goal.milestones[0].id as string;
+      expect(
+        (await player.post(`/api/milestones/${milestoneId}/submit`).send({ note: '已交付' })).status,
+      ).toBe(200);
+      expect(
+        (
+          await vapi.post(`/api/verifier/milestones/${milestoneId}/approve`).send({
+            evidenceType: 'delivery',
+            evidenceSummary: '已验证',
+            splitRelease: false,
+          })
+        ).status,
+      ).toBe(200);
+
+      const sync = await vapi.post('/api/verifier/sync-projects').send({
+        projects: [],
+        focusTasks: [
+          {
+            externalId: 'task-delivery',
+            title: '交付功能',
+            priorityScore: 90,
+            baseRewardAmount: 50,
+          },
+        ],
+      });
+      expect(sync.status).toBe(200);
+      const taskId = (
+        sync.body.bootstrap.focusTasks as FocusTask[]
+      ).find((task) => task.externalId === 'task-delivery')!.id;
+      expect(
+        (await player.post(`/api/focus-tasks/${taskId}/submit`).send({ note: '完成' })).status,
+      ).toBe(200);
+      expect(
+        (
+          await vapi.post(`/api/verifier/focus-tasks/${taskId}/approve`).send({
+            evidenceType: 'delivery',
+            evidenceSummary: '已验收',
+            splitRelease: false,
+          })
+        ).status,
+      ).toBe(200);
+
+      const weightRes = await player.post('/api/goals/goal-weight-demo/weight').send({
+        weightKg: 73.4,
+        photoBase64: photoDataUrl(pngBuffer(401)),
+      });
+      expect(weightRes.status).toBe(200);
+      expect(weightRes.body.weightLog.verificationStatus).toBe('pending');
+      const weightLogId = weightRes.body.weightLog.id as string;
+      expect(
+        (
+          await vapi
+            .post(`/api/verifier/weight-logs/${weightLogId}/approve`)
+            .send({ verifiedWeightKg: 73.4 })
+        ).status,
+      ).toBe(200);
+
+      expect(
+        (
+          await vapi.post('/api/verifier/revenue').send({
+            externalId: 'order-real',
+            source: 'consulting',
+            netRevenue: 5000,
+            commissionRate: 0.12,
+          })
+        ).status,
+      ).toBe(200);
+
+      bs = (await player.get('/api/bootstrap')).body as BootstrapResponse;
+      expect(bs.stats.realOutcomes).toEqual({
+        monthlyGrossRevenue: 5000,
+        monthlyDeliveries: 2,
+        weightDeltaKg: -1.6,
+      });
+    } finally {
+      vctx.db.close();
+    }
+  });
+
+  it('grants two automatic rest days per month and flags recovery after 3 idle days', async () => {
+    const ctx = createTestContext();
+    try {
+      const cookie = await login(ctx);
+      const api = authed(ctx, cookie);
+
+      let bs = (await api.get('/api/bootstrap')).body as BootstrapResponse;
+      expect(bs.stats.recovery).toEqual({
+        daysSinceLastActivity: 0,
+        needsRecovery: false,
+        restDaysUsedThisMonth: 0,
+        restDaysMaxPerMonth: 2,
+        suggestedActionTitle: '健康饮食打卡',
+      });
+
+      expect((await api.post('/api/actions/action-morning-move/checkin').send({})).status).toBe(200);
+      ctx.advanceDays(2);
+      expect((await api.post('/api/actions/action-morning-move/checkin').send({})).status).toBe(200);
+      bs = (await api.get('/api/bootstrap')).body as BootstrapResponse;
+      expect(bs.stats.currentStreakDays).toBe(2);
+      expect(bs.stats.recovery.restDaysUsedThisMonth).toBe(1);
+
+      ctx.advanceDays(2);
+      expect((await api.post('/api/actions/action-morning-move/checkin').send({})).status).toBe(200);
+      bs = (await api.get('/api/bootstrap')).body as BootstrapResponse;
+      expect(bs.stats.currentStreakDays).toBe(3);
+      expect(bs.stats.recovery.restDaysUsedThisMonth).toBe(2);
+
+      ctx.advanceDays(2);
+      expect((await api.post('/api/actions/action-morning-move/checkin').send({})).status).toBe(200);
+      bs = (await api.get('/api/bootstrap')).body as BootstrapResponse;
+      expect(bs.stats.currentStreakDays).toBe(1);
+      expect(bs.stats.recovery.restDaysUsedThisMonth).toBe(2);
+
+      ctx.advanceDays(3);
+      bs = (await api.get('/api/bootstrap')).body as BootstrapResponse;
+      expect(bs.stats.recovery).toMatchObject({
+        daysSinceLastActivity: 3,
+        needsRecovery: true,
+        restDaysUsedThisMonth: 2,
+        restDaysMaxPerMonth: 2,
+        suggestedActionTitle: '健康饮食打卡',
+      });
+    } finally {
+      ctx.db.close();
+    }
+  });
+
+  it('suggests the highest-priority active focus task during recovery', async () => {
+    const vctx = createTestContext({ verifierApiKey: VERIFIER_KEY });
+    try {
+      const vapi = verifierApi(vctx);
+      const cookie = await login(vctx);
+      const player = authed(vctx, cookie);
+      expect(
+        (
+          await vapi.post('/api/verifier/sync-projects').send({
+            projects: [],
+            focusTasks: [
+              { externalId: 'task-low', title: '整理桌面', priorityScore: 10, baseRewardAmount: 10 },
+              {
+                externalId: 'task-high',
+                title: '完成关键交付',
+                priorityScore: 95,
+                baseRewardAmount: 80,
+              },
+            ],
+          })
+        ).status,
+      ).toBe(200);
+      expect(
+        (await player.post('/api/actions/action-morning-move/checkin').send({})).status,
+      ).toBe(200);
+      vctx.advanceDays(3);
+      const bs = (await player.get('/api/bootstrap')).body as BootstrapResponse;
+      expect(bs.stats.recovery).toMatchObject({
+        daysSinceLastActivity: 3,
+        needsRecovery: true,
+        suggestedActionTitle: '完成关键交付',
+      });
+    } finally {
+      vctx.db.close();
+    }
+  });
+
+  it('tracks sync health and flags stale syncs after 12 hours', async () => {
+    const vctx = createTestContext({ verifierApiKey: VERIFIER_KEY });
+    try {
+      const vapi = verifierApi(vctx);
+      const cookie = await login(vctx);
+      const player = authed(vctx, cookie);
+
+      let bs = (await player.get('/api/bootstrap')).body as BootstrapResponse;
+      expect(bs.stats.syncHealth).toEqual({
+        lastSyncAt: null,
+        lastSyncSource: null,
+        stale: false,
+      });
+
+      expect(
+        (
+          await vapi
+            .post('/api/verifier/sync-projects')
+            .send({ projects: [], syncSource: 'github-radar' })
+        ).status,
+      ).toBe(200);
+      bs = (await player.get('/api/bootstrap')).body as BootstrapResponse;
+      expect(bs.stats.syncHealth).toEqual({
+        lastSyncAt: '2026-03-02T04:00:00.000Z',
+        lastSyncSource: 'github-radar',
+        stale: false,
+      });
+
+      vctx.advanceHours(12);
+      bs = (await player.get('/api/bootstrap')).body as BootstrapResponse;
+      expect(bs.stats.syncHealth.stale).toBe(false);
+
+      vctx.advanceHours(1);
+      bs = (await player.get('/api/bootstrap')).body as BootstrapResponse;
+      expect(bs.stats.syncHealth.stale).toBe(true);
+
+      expect(
+        (
+          await vapi
+            .post('/api/verifier/sync-projects')
+            .send({ projects: [], syncSource: 'cron' })
+        ).status,
+      ).toBe(200);
+      bs = (await player.get('/api/bootstrap')).body as BootstrapResponse;
+      expect(bs.stats.syncHealth).toMatchObject({
+        lastSyncAt: '2026-03-02T17:00:00.000Z',
+        lastSyncSource: 'cron',
+        stale: false,
+      });
+    } finally {
+      vctx.db.close();
+    }
+  });
+
+  it('releases mature escrow rewards from the background timer', async () => {
+    const ctx = createTestContext({ escrowTimerMs: 20 });
+    const stop = ctx.app.locals.stopEscrowTimer as (() => void) | undefined;
+    try {
+      const nowIso = ctx.getNow().toISOString();
+      const pastIso = new Date(ctx.getNow().getTime() - 3_600_000).toISOString();
+      ctx.db
+        .prepare(
+          "INSERT INTO escrow_rewards (id, source_type, ref_id, summary, amount, bucket_id, release_at, released_at, created_at) VALUES ('escrow-timer', 'milestone', 'ms-1', '计时器测试', 40, 'general', ?, NULL, ?)",
+        )
+        .run(pastIso, nowIso);
+
+      let released = false;
+      for (let attempt = 0; attempt < 25; attempt += 1) {
+        const row = ctx.db
+          .prepare("SELECT released_at FROM escrow_rewards WHERE id = 'escrow-timer'")
+          .get() as { released_at: string | null };
+        if (row.released_at) {
+          released = true;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      expect(released).toBe(true);
+      const bucket = ctx.db
+        .prepare("SELECT balance FROM buckets WHERE id = 'general'")
+        .get() as { balance: number };
+      expect(bucket.balance).toBe(40);
+    } finally {
+      stop?.();
+      ctx.db.close();
+    }
+  });
+
+  it('blocks SSRF targets and private DNS/redirects in POST /api/wishes/parse-link', async () => {
+    const blockedTargets = [
+      'http://127.0.0.1/secret',
+      'http://169.254.169.254/latest/meta-data',
+      'http://10.0.0.1/admin',
+      'http://192.168.1.10/',
+      'http://0.0.0.0/',
+      'http://[::1]/',
+      'http://localhost:3000/',
+      'file:///etc/passwd',
+      'ftp://example.com/file',
+    ];
+    const ctx = createTestContext();
+    try {
+      const cookie = await login(ctx);
+      const api = authed(ctx, cookie);
+      for (const target of blockedTargets) {
+        const res = await api.post('/api/wishes/parse-link').send({ textOrUrl: target });
+        expect(res.status).toBe(400);
+        expect(['UNSAFE_URL', 'INVALID_URL']).toContain(res.body.error);
+      }
+    } finally {
+      ctx.db.close();
+    }
+
+    const privateCtx = createTestContext({
+      wishLinkLookup: async () => ['10.0.0.5'],
+      wishLinkFetcher: async () => ({ status: 200, headers: {}, body: '<title>never</title>' }),
+    });
+    try {
+      const privateCookie = await login(privateCtx);
+      const privateApi = authed(privateCtx, privateCookie);
+      const res = await privateApi
+        .post('/api/wishes/parse-link')
+        .send({ textOrUrl: 'http://rebind.example/' });
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe('UNSAFE_URL');
+    } finally {
+      privateCtx.db.close();
+    }
+  });
+
+  it('re-validates every redirect hop and blocks redirects to localhost', async () => {
+    let fetchCount = 0;
+    const ctx = createTestContext({
+      wishLinkLookup: async (hostname) => (hostname === 'public.example' ? ['93.184.216.34'] : []),
+      wishLinkFetcher: async () => {
+        fetchCount += 1;
+        return {
+          status: 302,
+          headers: { location: 'http://127.0.0.1/secret' },
+          body: '',
+        };
+      },
+    });
+    try {
+      const cookie = await login(ctx);
+      const api = authed(ctx, cookie);
+      const res = await api
+        .post('/api/wishes/parse-link')
+        .send({ textOrUrl: 'https://public.example/start' });
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe('UNSAFE_URL');
+      expect(fetchCount).toBe(1);
+    } finally {
+      ctx.db.close();
+    }
+  });
+
+  it('extracts og metadata and price hints from public HTML with a mock fetcher', async () => {
+    const lookup = async (hostname: string): Promise<string[]> =>
+      hostname === 'shop.example' ? ['93.184.216.34'] : [];
+    const fetcher = async (url: string) => {
+      if (url === 'https://shop.example/products/chair') {
+        return {
+          status: 200,
+          headers: { 'content-type': 'text/html' },
+          body: `<!doctype html><html><head>
+            <title>Fallback Chair</title>
+            <meta property="og:title" content="Cozy &amp; Comfy Chair" />
+            <meta property="og:image" content="/images/chair.jpg" />
+            <meta property="og:price:amount" content="1,299.00" />
+          </head><body>Buy now</body></html>`,
+        };
+      }
+      if (url === 'https://shop.example/lamp') {
+        return {
+          status: 200,
+          headers: {},
+          body: '<html><head><title>Nice Lamp</title></head><body>价格 ￥123 包邮</body></html>',
+        };
+      }
+      return { status: 404, headers: {}, body: '' };
+    };
+    const ctx = createTestContext({ wishLinkLookup: lookup, wishLinkFetcher: fetcher });
+    try {
+      const cookie = await login(ctx);
+      const api = authed(ctx, cookie);
+
+      const chair = await api.post('/api/wishes/parse-link').send({
+        textOrUrl: '朋友推荐这个 https://shop.example/products/chair 很舒服',
+      });
+      expect(chair.status).toBe(200);
+      expect(chair.body).toEqual({
+        title: 'Cozy & Comfy Chair',
+        price: 1299,
+        imageUrl: 'https://shop.example/images/chair.jpg',
+        productUrl: 'https://shop.example/products/chair',
+      });
+
+      const lamp = await api
+        .post('/api/wishes/parse-link')
+        .send({ textOrUrl: 'https://shop.example/lamp' });
+      expect(lamp.status).toBe(200);
+      expect(lamp.body).toEqual({
+        title: 'Nice Lamp',
+        price: 123,
+        imageUrl: '',
+        productUrl: 'https://shop.example/lamp',
+      });
+    } finally {
+      ctx.db.close();
+    }
+
+    const redirectFetcher = async (url: string) => {
+      if (url === 'https://shop.example/old') {
+        return { status: 301, headers: { location: '/products/chair' }, body: '' };
+      }
+      return fetcher(url);
+    };
+    const redirectCtx = createTestContext({
+      wishLinkLookup: lookup,
+      wishLinkFetcher: redirectFetcher,
+    });
+    try {
+      const rcookie = await login(redirectCtx);
+      const rapi = authed(redirectCtx, rcookie);
+      const redirected = await rapi
+        .post('/api/wishes/parse-link')
+        .send({ textOrUrl: 'https://shop.example/old' });
+      expect(redirected.status).toBe(200);
+      expect(redirected.body.productUrl).toBe('https://shop.example/products/chair');
+      expect(redirected.body.title).toBe('Cozy & Comfy Chair');
+    } finally {
+      redirectCtx.db.close();
+    }
+  });
+
+  it('enforces redirect limits, body size limits, and request timeouts in the link parser', async () => {
+    const publicLookup = async () => ['93.184.216.34'];
+    let hops = 0;
+    await expect(
+      parseWishLink('https://loop.example/start', {
+        lookup: publicLookup,
+        fetcher: async () => {
+          hops += 1;
+          return { status: 302, headers: { location: `/hop-${hops}` }, body: '' };
+        },
+      }),
+    ).rejects.toMatchObject({ status: 400, code: 'TOO_MANY_REDIRECTS' });
+    expect(hops).toBe(4);
+
+    await expect(
+      parseWishLink('https://big.example/', {
+        lookup: publicLookup,
+        fetcher: async () => ({ status: 200, headers: {}, body: 'x'.repeat(1024 * 1024 + 1) }),
+      }),
+    ).rejects.toMatchObject({ status: 400, code: 'LINK_TOO_LARGE' });
+
+    await expect(
+      parseWishLink('https://slow.example/', {
+        lookup: publicLookup,
+        timeoutMs: 30,
+        fetcher: () => new Promise(() => {}),
+      }),
+    ).rejects.toMatchObject({ status: 400, code: 'LINK_TIMEOUT' });
+  });
+
+  it('auto-parses verifier wishes from textOrUrl and falls back gracefully when fetching fails', async () => {
+    const lookup = async (hostname: string): Promise<string[]> => {
+      if (hostname === 'shop.example' || hostname === 'cdn.shop.example') return ['93.184.216.34'];
+      if (hostname === 'down.example') return ['93.184.216.35'];
+      return [];
+    };
+    const fetcher = async (url: string) => {
+      if (url === 'https://shop.example/products/chair') {
+        return {
+          status: 200,
+          headers: { 'content-type': 'text/html' },
+          body: '<html><head><meta property="og:title" content="露营椅"><meta property="og:image" content="https://cdn.shop.example/chair.jpg"><meta property="og:price:amount" content="1299"></head></html>',
+        };
+      }
+      throw new Error('network down');
+    };
+    const vctx = createTestContext({
+      verifierApiKey: VERIFIER_KEY,
+      wishLinkLookup: lookup,
+      wishLinkFetcher: fetcher,
+    });
+    try {
+      const vapi = verifierApi(vctx);
+      const parsed = await vapi.post('/api/verifier/wishes').send({
+        textOrUrl: 'https://shop.example/products/chair',
+        wishType: 'experience',
+      });
+      expect(parsed.status).toBe(200);
+      expect(parsed.body.wish).toMatchObject({
+        title: '露营椅',
+        wishType: 'experience',
+        price: 1299,
+        imageUrl: 'https://cdn.shop.example/chair.jpg',
+        productUrl: 'https://shop.example/products/chair',
+        shardsRequired: 3,
+        coolingHours: 168,
+      });
+
+      const fallback = await vapi.post('/api/verifier/wishes').send({
+        textOrUrl: 'https://down.example/item',
+        price: 80,
+        wishType: 'item',
+      });
+      expect(fallback.status).toBe(200);
+      expect(fallback.body.wish).toMatchObject({
+        title: 'down.example/item',
+        wishType: 'item',
+        price: 80,
+        productUrl: 'https://down.example/item',
+        coolingHours: 72,
+        shardsRequired: 0,
+      });
+
+      const plainText = await vapi.post('/api/verifier/wishes').send({
+        textOrUrl: '朋友推荐的露营椅',
+      });
+      expect(plainText.status).toBe(200);
+      expect(plainText.body.wish).toMatchObject({
+        title: '朋友推荐的露营椅',
+        price: 0,
+        wishType: 'item',
+      });
+    } finally {
+      vctx.db.close();
+    }
+  });
+});
+
+describe('v3 adversarial review regressions', () => {
+  it('strips intranet/private og:image URLs during link parsing and passes pinned resolved IP to fetcher', async () => {
+    let observedAddress: string | undefined;
+    const vctx = createTestContext({
+      authRequired: false,
+      wishLinkLookup: async (host) => (host === 'safe.example' ? ['93.184.216.34'] : ['127.0.0.1']),
+      wishLinkFetcher: async (_url, init) => {
+        observedAddress = init.resolvedAddress;
+        return {
+          status: 200,
+          headers: { 'content-type': 'text/html' },
+          body: '<html><head><meta property="og:title" content="商品"/><meta property="og:image" content="http://127.0.0.1:8080/admin.png"/></head><body>¥199</body></html>',
+        };
+      },
+    });
+    try {
+      const res = await request(vctx.app)
+        .post('/api/wishes/parse-link')
+        .set(CSRF_HEADER)
+        .send({ textOrUrl: 'https://safe.example/item' });
+      expect(res.status).toBe(200);
+      expect(observedAddress).toBe('93.184.216.34');
+      expect(res.body.title).toBe('商品');
+      expect(res.body.imageUrl).toBe('');
+    } finally {
+      vctx.db.close();
+    }
+  });
+
+  it('allows revenue and refund sharing the same externalId, caps refunds at awarded commission, and rejects unknown sources', async () => {
+    const vctx = createTestContext({ verifierApiKey: VERIFIER_KEY });
+    try {
+      const vapi = verifierApi(vctx);
+      // Seed 500 unrelated funds in general
+      vctx.db.prepare("UPDATE buckets SET balance = 500 WHERE id = 'general'").run();
+
+      // Unknown source refund -> 404
+      const unknownRefund = await vapi
+        .post('/api/verifier/revenue/refund')
+        .send({ source: 'nonexistent', externalId: 'ord-1', refundAmount: 100 });
+      expect(unknownRefund.status).toBe(404);
+      expect(unknownRefund.body.error).toBe('REVENUE_NOT_FOUND');
+
+      // Record 1000 net revenue at 12% = 120 commission with externalId 'ord-42'
+      const rev = await vapi
+        .post('/api/verifier/revenue')
+        .send({ source: 'shop', externalId: 'ord-42', netRevenue: 1000, commissionRate: 0.12 });
+      expect(rev.status).toBe(200);
+      expect(rev.body.awardedAmount).toBe(120);
+
+      // Refund referencing the SAME externalId 'ord-42' with refundAmount 500 must NOT collide (200) and MUST cap at 120 (not drain the 500 unrelated funds!)
+      const ref = await vapi
+        .post('/api/verifier/revenue/refund')
+        .send({ source: 'shop', externalId: 'ord-42', refundAmount: 500, reason: '全额退款' });
+      expect(ref.status).toBe(200);
+      expect(ref.body.duplicate).toBe(false);
+      expect(ref.body.reversedAmount).toBe(120);
+      expect(ref.body.bootstrap.buckets.find((b: Bucket) => b.id === 'general').balance).toBe(500);
+    } finally {
+      vctx.db.close();
+    }
+  });
+
+  it('backfills legacy v2 ledger revenue rows into revenue_events during migration', () => {
+    const db = openDatabase(':memory:', { seed: true });
+    try {
+      // Simulate a legacy v2 revenue ledger row created without a revenue_events entry
+      db.prepare('DELETE FROM revenue_events').run();
+      db.prepare(
+        "INSERT INTO ledger (id, type, amount_delta, shards_delta, bucket_id, ref_id, summary, created_at) VALUES ('leg-rev-1', 'revenue', 120, 0, 'general', 'legacy-ref-1', '旧版营收', ?)",
+      ).run(BASE_CLOCK);
+
+      // Re-run migrate() -> should backfill without duplicating
+      migrate(db);
+      migrate(db);
+      const bootstrap = getBootstrap(db, false, new Date(BASE_CLOCK));
+      expect(bootstrap.stats.realOutcomes.monthlyGrossRevenue).toBe(1000);
+    } finally {
+      db.close();
     }
   });
 });

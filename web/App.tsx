@@ -1,5 +1,10 @@
-import { Gem, Moon, Settings, Sparkles, Sun, Target } from "lucide-react";
+import { CloudOff, Gem, Moon, Settings, Sparkles, Sun, Target } from "lucide-react";
 import { useEffect, useState } from "react";
+import {
+  flushOfflineQueue,
+  readQueue,
+  subscribeOfflineQueue,
+} from "./offlineQueue";
 import { useApp, useTheme } from "./store";
 import { LoginView } from "./components/LoginView";
 import { GoalsTab } from "./components/GoalsTab";
@@ -24,10 +29,34 @@ function TabIcon({ id, size = 20 }: { id: Tab; size?: number }) {
 }
 
 export default function App() {
-  const { auth, data, loaded, bootError, clearBootError, refresh } = useApp();
+  const { auth, data, loaded, bootError, clearBootError, refresh, setBootstrap } = useApp();
   const { mode, resolved, setMode } = useTheme();
   const [tab, setTab] = useState<Tab>("today");
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [online, setOnline] = useState(() => (typeof navigator === "undefined" ? true : navigator.onLine));
+  const [queued, setQueued] = useState(() => readQueue().length);
+
+  useEffect(() => subscribeOfflineQueue(() => setQueued(readQueue().length)), []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const sync = async () => {
+      if (typeof navigator !== "undefined") setOnline(navigator.onLine);
+      if (typeof navigator !== "undefined" && !navigator.onLine) return;
+      if (readQueue().length === 0) return;
+      const result = await flushOfflineQueue();
+      if (cancelled) return;
+      if (result.bootstrap) setBootstrap(result.bootstrap);
+    };
+    void sync();
+    window.addEventListener("online", sync);
+    window.addEventListener("offline", sync);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("online", sync);
+      window.removeEventListener("offline", sync);
+    };
+  }, [setBootstrap]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -88,6 +117,15 @@ export default function App() {
 
   return (
     <div className="flex min-h-dvh flex-col">
+      {(!online || queued > 0) && (
+        <div
+          role="status"
+          className="safe-top flex items-center justify-center gap-1.5 bg-stone-900/90 px-4 py-1.5 text-[11px] font-semibold text-stone-100 dark:bg-slate-800/90"
+        >
+          <CloudOff size={12} aria-hidden />
+          离线模式 · 已暂存 {queued} 条记录，联网后自动同步
+        </div>
+      )}
       <header className="safe-top sticky top-0 z-40 border-b border-stone-200/70 bg-canvas/85 backdrop-blur-md dark:border-slate-700/60 dark:bg-canvas-dark/85">
         <div className="mx-auto flex h-14 max-w-5xl items-center justify-between gap-3 px-4">
           <div className="flex items-center gap-2">

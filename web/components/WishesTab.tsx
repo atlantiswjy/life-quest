@@ -1,6 +1,6 @@
 import { Clock, ExternalLink, Pencil, Plus, ShoppingBag, Sparkles, Trash2, Trophy } from "lucide-react";
 import { useMemo, useState } from "react";
-import type { WishItem } from "../../shared/types";
+import type { BootstrapResponse, ReflectionRating, WishItem } from "../../shared/types";
 import { api, rest } from "../api";
 import { useApp, useNow } from "../store";
 import { bucketById, cn, formatDateTimeLabel, WishIcon, yuan } from "../utils";
@@ -10,6 +10,19 @@ import { Segmented } from "./Segmented";
 import { WishFormModal } from "./WishFormModal";
 
 type Filter = "pending" | "redeemed" | "resisted";
+
+const REFLECTION_LABELS: Record<ReflectionRating, string> = {
+  worth_it: "超值",
+  meh: "一般",
+  regret: "后悔",
+};
+
+const REFLECTION_OPTIONS = [
+  { value: "worth_it" as const, label: "超值" },
+  { value: "meh" as const, label: "一般" },
+  { value: "regret" as const, label: "后悔" },
+];
+
 type Panel =
   | { kind: "edit"; wish: WishItem }
   | { kind: "delete"; wish: WishItem }
@@ -23,6 +36,22 @@ export function WishesTab() {
   const [creating, setCreating] = useState(false);
   const [panel, setPanel] = useState<Panel | null>(null);
   const [busy, setBusy] = useState(false);
+  const [ratingId, setRatingId] = useState<string | null>(null);
+
+  const reflection = data.stats.reflectionSummary;
+
+  const rate = async (wish: WishItem, rating: ReflectionRating) => {
+    if (ratingId) return;
+    setRatingId(wish.id);
+    try {
+      const result = await rest.reflectWish(wish.id, { rating });
+      setBootstrap(result.bootstrap);
+    } catch (error) {
+      notifyError(error);
+    } finally {
+      setRatingId(null);
+    }
+  };
 
   const lists = useMemo(() => {
     const sorted = [...data.wishes].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
@@ -103,6 +132,13 @@ export function WishesTab() {
         </section>
       )}
 
+      {filter === "redeemed" && reflection && reflection.totalReflected > 0 && (
+        <p className="tnum px-1 text-xs font-semibold text-stone-500 dark:text-slate-400">
+          消费复盘 · 超值率 {reflection.worthItRatePct ?? 0}%（超值 {reflection.worthItCount} / 一般 {reflection.mehCount} / 后悔{" "}
+          {reflection.regretCount}）
+        </p>
+      )}
+
       {filter === "pending" && lists.pending.length === 0 && (
         <EmptyState
           icon={ShoppingBag}
@@ -138,6 +174,8 @@ export function WishesTab() {
             frozen={frozen}
             freezeLeft={freezeLeft}
             onPanel={setPanel}
+            rating={ratingId === wish.id}
+            onRate={(rating) => void rate(wish, rating)}
           />
         ))}
       </div>
@@ -219,6 +257,8 @@ function WishCard({
   frozen,
   freezeLeft,
   onPanel,
+  rating,
+  onRate,
 }: {
   wish: WishItem;
   now: number;
@@ -226,6 +266,8 @@ function WishCard({
   frozen?: boolean;
   freezeLeft?: number;
   onPanel: (panel: Panel) => void;
+  rating?: boolean;
+  onRate?: (rating: ReflectionRating) => void;
 }) {
   const { data } = useApp();
   const bucket = bucketById(data.buckets, wish.bucketId);
@@ -274,6 +316,9 @@ function WishCard({
           )}
           {wish.shardsRequired > 0 && (
             <span className="chip bg-violet-100 text-violet-700 dark:bg-violet-500/20 dark:text-violet-300">◆ {wish.shardsRequired}</span>
+          )}
+          {wish.wishType === "experience" && (
+            <span className="chip bg-sky-50 text-sky-700 dark:bg-sky-500/15 dark:text-sky-300">体验奖励</span>
           )}
         </div>
 
@@ -329,10 +374,43 @@ function WishCard({
         )}
 
         {variant === "redeemed" && (
-          <p className="mt-2 flex items-center gap-1.5 text-sm font-semibold text-emerald-600 dark:text-emerald-300">
-            <Trophy size={14} aria-hidden /> 已换到 · {formatDateTimeLabel(wish.redeemedAt)}
-            {wish.shardsRequired > 0 && <span className="text-stone-400 dark:text-slate-500">· 用了 {wish.shardsRequired} 碎片</span>}
-          </p>
+          <>
+            <p className="mt-2 flex items-center gap-1.5 text-sm font-semibold text-emerald-600 dark:text-emerald-300">
+              <Trophy size={14} aria-hidden /> 已换到 · {formatDateTimeLabel(wish.redeemedAt)}
+              {wish.shardsRequired > 0 && <span className="text-stone-400 dark:text-slate-500">· 用了 {wish.shardsRequired} 碎片</span>}
+            </p>
+            {wish.reflectionRating ? (
+              <span
+                className={cn(
+                  "chip mt-2",
+                  wish.reflectionRating === "worth_it"
+                    ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300"
+                    : wish.reflectionRating === "meh"
+                      ? "bg-stone-100 text-stone-600 dark:bg-slate-700/70 dark:text-slate-300"
+                      : "bg-rose-50 text-rose-600 dark:bg-rose-500/15 dark:text-rose-300",
+                )}
+              >
+                {REFLECTION_LABELS[wish.reflectionRating]}
+              </span>
+            ) : (
+              onRate && (
+                <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] font-medium text-stone-400 dark:text-slate-500">用得值吗</span>
+                  {REFLECTION_OPTIONS.map((option) => (
+                    <button
+                      key={option.value}
+                      type="button"
+                      disabled={rating}
+                      onClick={() => onRate(option.value)}
+                      className="press rounded-full border border-stone-200 px-2.5 py-1 text-xs font-semibold text-stone-600 hover:bg-stone-100 disabled:opacity-50 dark:border-slate-600 dark:text-slate-300 dark:hover:bg-slate-700/70"
+                    >
+                      {option.label}
+                    </button>
+                  ))}
+                </div>
+              )
+            )}
+          </>
         )}
         {variant === "resisted" && (
           <p className="mt-2 text-sm font-semibold text-emerald-600 dark:text-emerald-300">

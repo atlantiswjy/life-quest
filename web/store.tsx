@@ -78,6 +78,31 @@ export const emptyStats: GameStats = {
     overflowCredit: 0,
     overflowShardStep: 150,
   },
+  realOutcomes: {
+    monthlyGrossRevenue: 0,
+    monthlyDeliveries: 0,
+    weightDeltaKg: null,
+  },
+  recovery: {
+    daysSinceLastActivity: 0,
+    needsRecovery: false,
+    restDaysUsedThisMonth: 0,
+    restDaysMaxPerMonth: 2,
+    suggestedActionTitle: null,
+  },
+  syncHealth: {
+    lastSyncAt: null,
+    lastSyncSource: null,
+    stale: false,
+  },
+  reflectionSummary: {
+    totalReflected: 0,
+    worthItCount: 0,
+    mehCount: 0,
+    regretCount: 0,
+    worthItRatePct: null,
+    pendingReflectionCount: 0,
+  },
   redemptionFreezeUntil: null,
   recentActivity: [],
 };

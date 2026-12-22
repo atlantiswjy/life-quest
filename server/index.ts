@@ -12,6 +12,10 @@ const host = process.env.HOST ?? '0.0.0.0';
 
 const app = createApp();
 const db = app.locals.db as Database.Database;
+const stopEscrowTimer = (): void => {
+  const stop = app.locals.stopEscrowTimer as (() => void) | undefined;
+  stop?.();
+};
 
 const server = app.listen(port, host, () => {
   console.log(
@@ -21,6 +25,7 @@ const server = app.listen(port, host, () => {
 
 server.on('error', (error) => {
   console.error('[life-quest] HTTP 服务错误:', error);
+  stopEscrowTimer();
   try {
     db.close();
   } catch {
@@ -38,6 +43,7 @@ function shutdown(signal: string): void {
 
   const forceTimer = setTimeout(() => {
     console.error('[life-quest] 关闭超时，强制退出');
+    stopEscrowTimer();
     try {
       db.close();
     } catch {
@@ -49,6 +55,7 @@ function shutdown(signal: string): void {
 
   server.close((error) => {
     clearTimeout(forceTimer);
+    stopEscrowTimer();
     try {
       db.close();
     } catch (closeError) {

@@ -2,6 +2,8 @@ export type BucketColor = 'amber' | 'indigo' | 'emerald' | 'rose' | 'sky' | 'vio
 export type GoalCategory = 'weight' | 'project' | 'habit';
 export type GoalStatus = 'active' | 'completed' | 'archived';
 export type WishStatus = 'pending' | 'redeemed' | 'resisted';
+export type WishType = 'item' | 'experience';
+export type ReflectionRating = 'worth_it' | 'meh' | 'regret';
 export type ReviewStatus = 'idle' | 'pending_review' | 'approved' | 'rejected';
 export type WeightVerificationStatus = 'pending' | 'verified' | 'rejected';
 export type RadarCategory = 'urgent' | 'ops' | 'dev' | 'creative' | 'life';
@@ -16,6 +18,7 @@ export type LedgerType =
   | 'redeem'
   | 'focus_task'
   | 'revenue'
+  | 'revenue_refund'
   | 'escrow_release'
   | 'overflow_shard';
 
@@ -117,6 +120,7 @@ export interface WeightLog {
 export interface WishItem {
   id: string;
   title: string;
+  wishType: WishType;
   price: number; // integer CNY yuan >= 0
   bucketId: string;
   shardsRequired: number; // integer >= 0
@@ -128,6 +132,9 @@ export interface WishItem {
   status: WishStatus;
   redeemedAt: string | null;
   resistedAt: string | null;
+  reflectionRating: ReflectionRating | null;
+  reflectionNote: string;
+  reflectedAt: string | null;
   createdAt: string;
 }
 
@@ -185,6 +192,7 @@ export interface EscrowReward {
 
 export interface UntrackedSpendRecord {
   id: string;
+  externalId: string | null;
   amount: number;
   summary: string;
   occurredDate: string;
@@ -226,6 +234,35 @@ export interface MonthlyBudgetStatus {
   overflowShardStep: number; // 150
 }
 
+export interface RealOutcomesStats {
+  monthlyGrossRevenue: number; // actual verified net revenue reported this month (before commission)
+  monthlyDeliveries: number; // verified milestones + focus tasks completed this month
+  weightDeltaKg: number | null; // latest verified weight - startWeight (negative means lost weight)
+}
+
+export interface RecoveryStatus {
+  daysSinceLastActivity: number;
+  needsRecovery: boolean; // true when >= 3 days inactive (and user has prior activity)
+  restDaysUsedThisMonth: number; // up to 2 automatic no-shame rest days per month
+  restDaysMaxPerMonth: number; // 2
+  suggestedActionTitle: string | null;
+}
+
+export interface SyncHealthStatus {
+  lastSyncAt: string | null;
+  lastSyncSource: string | null;
+  stale: boolean; // true if lastSyncAt is > 12h ago (when a sync has occurred before)
+}
+
+export interface ReflectionSummary {
+  totalReflected: number;
+  worthItCount: number;
+  mehCount: number;
+  regretCount: number;
+  worthItRatePct: number | null;
+  pendingReflectionCount: number; // redeemed >= 30 days ago without rating
+}
+
 export interface GameStats {
   totalBalance: number;
   escrowBalance: number;
@@ -240,6 +277,10 @@ export interface GameStats {
   todayCheckinCount: number;
   weeklyBonus: WeeklyBonusStatus;
   monthlyBudget: MonthlyBudgetStatus;
+  realOutcomes: RealOutcomesStats;
+  recovery: RecoveryStatus;
+  syncHealth: SyncHealthStatus;
+  reflectionSummary: ReflectionSummary;
   redemptionFreezeUntil: string | null;
   recentActivity: DailyActivityPoint[];
 }
@@ -286,4 +327,11 @@ export interface WeightLogMutationResponse {
 export interface MilestoneCompleteResponse {
   milestone: Milestone;
   bootstrap: BootstrapResponse;
+}
+
+export interface ParsedWishLinkResponse {
+  title: string;
+  price: number | null;
+  imageUrl: string;
+  productUrl: string;
 }

@@ -20,11 +20,17 @@ import type {
   Milestone,
   MilestoneCompleteResponse,
   MonthlyBudgetStatus,
+  ParsedWishLinkResponse,
   RadarCategory,
   RadarHealth,
   RadarProject,
   RadarStatus,
+  RealOutcomesStats,
+  RecoveryStatus,
+  ReflectionRating,
+  ReflectionSummary,
   ReviewStatus,
+  SyncHealthStatus,
   UntrackedSpendRecord,
   WeeklyBonusStatus,
   WeightLog,
@@ -33,9 +39,12 @@ import type {
   WeightStabilizationStatus,
   WishItem,
   WishStatus,
+  WishType,
 } from '../shared/types.js';
 import type { Db } from './db.js';
 import { getSetting, setSetting } from './db.js';
+import { HttpError } from './errors.js';
+import { extractFirstHttpUrl, parseWishLink, type LinkParserOptions } from './link-parser.js';
 import {
   addDays,
   addHours,
@@ -45,37 +54,35 @@ import {
   todayInShanghai,
 } from './time.js';
 
+export { HttpError };
+
 export const WEEKLY_BONUS_REQUIRED_DAYS = 5;
 export const WEEKLY_BONUS_AMOUNT = 50;
 export const DEFAULT_MONTHLY_BASE_BUDGET_CAP = 1000;
 export const OVERFLOW_SHARD_STEP = 150;
 export const ESCROW_HOLD_HOURS = 48;
 export const DEFAULT_UNTRACKED_FREEZE_HOURS = 72;
+export const AUTO_REST_DAYS_PER_MONTH = 2;
+export const RECOVERY_IDLE_DAYS = 3;
+export const REFLECTION_PENDING_DAYS = 30;
+export const SYNC_STALE_HOURS = 12;
 const MAX_PHOTO_BYTES = 5 * 1024 * 1024;
 const MONTHLY_BASE_BUDGET_CAP_SETTING = 'monthly_base_budget_cap';
 const OVERFLOW_CREDIT_SETTING = 'overflow_credit';
 const REDEMPTION_FREEZE_SETTING = 'redemption_freeze_until';
+const LAST_SYNC_AT_SETTING = 'last_sync_at';
+const LAST_SYNC_SOURCE_SETTING = 'last_sync_source';
 
 const BUCKET_COLORS: readonly BucketColor[] = ['amber', 'indigo', 'emerald', 'rose', 'sky', 'violet'];
 const GOAL_CATEGORIES: readonly GoalCategory[] = ['weight', 'project', 'habit'];
 const GOAL_STATUSES: readonly GoalStatus[] = ['active', 'completed', 'archived'];
 const RADAR_CATEGORIES: readonly RadarCategory[] = ['urgent', 'ops', 'dev', 'creative', 'life'];
 const RADAR_STATUSES: readonly RadarStatus[] = ['active', 'waiting', 'paused', 'done'];
+const WISH_TYPES: readonly WishType[] = ['item', 'experience'];
+const REFLECTION_RATINGS: readonly ReflectionRating[] = ['worth_it', 'meh', 'regret'];
 const MAX_NOTE_LENGTH = 500;
 const RECENT_CHECKIN_LIMIT = 50;
 const RECENT_LEDGER_LIMIT = 50;
-
-export class HttpError extends Error {
-  readonly status: number;
-  readonly code: string;
-
-  constructor(status: number, code: string, message: string) {
-    super(message);
-    this.name = 'HttpError';
-    this.status = status;
-    this.code = code;
-  }
-}
 
 interface BucketRow {
   id: string;
@@ -164,6 +171,7 @@ interface WeightLogRow {
 interface WishRow {
   id: string;
   title: string;
+  wish_type: string;
   price: number;
   bucket_id: string;
   shards_required: number;
@@ -175,6 +183,9 @@ interface WishRow {
   status: string;
   redeemed_at: string | null;
   resisted_at: string | null;
+  reflection_rating: string | null;
+  reflection_note: string;
+  reflected_at: string | null;
   created_at: string;
 }
 
@@ -243,10 +254,24 @@ interface EscrowRewardRow {
 
 interface UntrackedSpendRow {
   id: string;
+  external_id: string | null;
   amount: number;
   summary: string;
   occurred_date: string;
   freeze_until: string;
+  created_at: string;
+}
+
+interface RevenueEventRow {
+  id: string;
+  source: string;
+  external_id: string | null;
+  event_kind: string;
+  net_revenue: number;
+  commission_rate: number;
+  awarded_amount: number;
+  bucket_id: string | null;
+  summary: string;
   created_at: string;
 }
 
@@ -284,6 +309,14 @@ function assertColor(value: string): BucketColor {
     throw new HttpError(400, 'VALIDATION_ERROR', '颜色不在可选范围内');
   }
   return value as BucketColor;
+}
+
+function assertWishType(value: string | null | undefined): WishType {
+  if (value === undefined || value === null || value === '') return 'item';
+  if (!WISH_TYPES.includes(value as WishType)) {
+    throw new HttpError(400, 'VALIDATION_ERROR', '心愿类型不正确');
+  }
+  return value as WishType;
 }
 
 function assertHttpUrl(value: string | null | undefined, label: string): string {
@@ -422,6 +455,7 @@ function mapWish(row: WishRow): WishItem {
   return {
     id: row.id,
     title: row.title,
+    wishType: (row.wish_type || 'item') as WishType,
     price: row.price,
     bucketId: row.bucket_id,
     shardsRequired: row.shards_required,
@@ -433,6 +467,9 @@ function mapWish(row: WishRow): WishItem {
     status: row.status as WishStatus,
     redeemedAt: row.redeemed_at,
     resistedAt: row.resisted_at,
+    reflectionRating: (row.reflection_rating ?? null) as ReflectionRating | null,
+    reflectionNote: row.reflection_note ?? '',
+    reflectedAt: row.reflected_at ?? null,
     createdAt: row.created_at,
   };
 }
@@ -511,6 +548,7 @@ function mapEscrowReward(row: EscrowRewardRow): EscrowReward {
 function mapUntrackedSpend(row: UntrackedSpendRow): UntrackedSpendRecord {
   return {
     id: row.id,
+    externalId: row.external_id ?? null,
     amount: row.amount,
     summary: row.summary,
     occurredDate: row.occurred_date,
@@ -675,7 +713,7 @@ function getMonthlyBaseEarned(db: Db, monthKey: string): number {
 }
 
 function getMonthlyRevenueEarned(db: Db, monthKey: string): number {
-  return Math.max(0, sumMonthlyLedger(db, monthKey, ['revenue']));
+  return Math.max(0, sumMonthlyLedger(db, monthKey, ['revenue', 'revenue_refund']));
 }
 
 export interface CreditBaseRewardInput {
@@ -1212,6 +1250,221 @@ function getActiveRedemptionFreeze(db: Db, now: Date): string | null {
   return new Date(parsed).toISOString();
 }
 
+function computeStreakProgress(
+  dateSet: Set<string>,
+  today: string,
+): { currentStreakDays: number; restDaysUsedThisMonth: number } {
+  if (dateSet.size === 0) return { currentStreakDays: 0, restDaysUsedThisMonth: 0 };
+  let earliest: string | null = null;
+  for (const date of dateSet) {
+    if (!earliest || date < earliest) earliest = date;
+  }
+  if (!earliest || earliest > today) {
+    return { currentStreakDays: 0, restDaysUsedThisMonth: 0 };
+  }
+
+  const restDaysByMonth = new Map<string, number>();
+  const canUseRestDay = (date: string): boolean => {
+    const monthKey = date.slice(0, 7);
+    return (restDaysByMonth.get(monthKey) ?? 0) < AUTO_REST_DAYS_PER_MONTH;
+  };
+  const consumeRestDay = (date: string): void => {
+    const monthKey = date.slice(0, 7);
+    restDaysByMonth.set(monthKey, (restDaysByMonth.get(monthKey) ?? 0) + 1);
+  };
+
+  let currentStreakDays = 0;
+  let cursor = earliest;
+  while (cursor <= today) {
+    if (dateSet.has(cursor)) {
+      currentStreakDays += 1;
+    } else if (cursor !== today) {
+      const next = addDays(cursor, 1);
+      const nextIsActive = dateSet.has(next);
+      const nextIsTodayStillOpen = next === today && !nextIsActive;
+      if (
+        currentStreakDays > 0 &&
+        (nextIsActive || nextIsTodayStillOpen) &&
+        canUseRestDay(cursor)
+      ) {
+        consumeRestDay(cursor);
+      } else {
+        currentStreakDays = 0;
+      }
+    }
+    cursor = addDays(cursor, 1);
+  }
+
+  return {
+    currentStreakDays,
+    restDaysUsedThisMonth: restDaysByMonth.get(today.slice(0, 7)) ?? 0,
+  };
+}
+
+function computeRealOutcomes(db: Db, today: string): RealOutcomesStats {
+  const monthKey = today.slice(0, 7);
+  const revenueRows = db
+    .prepare('SELECT event_kind, net_revenue, created_at FROM revenue_events')
+    .all() as Array<{ event_kind: string; net_revenue: number; created_at: string }>;
+  let grossRevenue = 0;
+  for (const row of revenueRows) {
+    if (ledgerMonthKey(row.created_at) !== monthKey) continue;
+    grossRevenue += row.event_kind === 'refund' ? -row.net_revenue : row.net_revenue;
+  }
+
+  let monthlyDeliveries = 0;
+  const milestoneRows = db
+    .prepare("SELECT completed_at FROM milestones WHERE completed = 1 AND completed_at IS NOT NULL")
+    .all() as Array<{ completed_at: string }>;
+  for (const row of milestoneRows) {
+    const parsed = Date.parse(row.completed_at);
+    if (!Number.isNaN(parsed) && todayInShanghai(new Date(parsed)).slice(0, 7) === monthKey) {
+      monthlyDeliveries += 1;
+    }
+  }
+  const focusTaskRows = db
+    .prepare("SELECT completed_at FROM focus_tasks WHERE status = 'completed' AND completed_at IS NOT NULL")
+    .all() as Array<{ completed_at: string }>;
+  for (const row of focusTaskRows) {
+    const parsed = Date.parse(row.completed_at);
+    if (!Number.isNaN(parsed) && todayInShanghai(new Date(parsed)).slice(0, 7) === monthKey) {
+      monthlyDeliveries += 1;
+    }
+  }
+
+  let weightDeltaKg: number | null = null;
+  const weightGoal = db
+    .prepare(
+      "SELECT * FROM goals WHERE category = 'weight' AND status = 'active' ORDER BY sort_order ASC, created_at ASC, rowid ASC LIMIT 1",
+    )
+    .get() as GoalRow | undefined;
+  if (weightGoal && weightGoal.start_weight !== null && weightGoal.start_weight !== undefined) {
+    const latestWeight = db
+      .prepare(
+        "SELECT weight_kg FROM weight_logs WHERE goal_id = ? AND verification_status = 'verified' ORDER BY log_date DESC, created_at DESC, rowid DESC LIMIT 1",
+      )
+      .get(weightGoal.id) as { weight_kg: number } | undefined;
+    if (latestWeight) {
+      const rawDelta = latestWeight.weight_kg - weightGoal.start_weight;
+      const delta = (Math.sign(rawDelta) * Math.round(Math.abs(rawDelta) * 10)) / 10;
+      weightDeltaKg = Object.is(delta, -0) ? 0 : delta;
+    }
+  }
+
+  return {
+    monthlyGrossRevenue: Math.max(0, grossRevenue),
+    monthlyDeliveries,
+    weightDeltaKg,
+  };
+}
+
+function computeLatestActivityDate(db: Db): string | null {
+  let latest: string | null = null;
+  const consider = (date: string | null | undefined): void => {
+    if (!date) return;
+    if (!latest || date > latest) latest = date;
+  };
+
+  const checkinRow = db.prepare('SELECT MAX(checkin_date) AS latest FROM checkins').get() as {
+    latest: string | null;
+  };
+  consider(checkinRow.latest);
+
+  const weightRow = db
+    .prepare(
+      "SELECT log_date FROM weight_logs WHERE verification_status = 'verified' ORDER BY log_date DESC, created_at DESC, rowid DESC LIMIT 1",
+    )
+    .get() as { log_date: string } | undefined;
+  consider(weightRow?.log_date);
+
+  const milestoneRows = db
+    .prepare("SELECT completed_at FROM milestones WHERE completed = 1 AND completed_at IS NOT NULL")
+    .all() as Array<{ completed_at: string }>;
+  for (const row of milestoneRows) {
+    const parsed = Date.parse(row.completed_at);
+    if (!Number.isNaN(parsed)) consider(todayInShanghai(new Date(parsed)));
+  }
+
+  return latest;
+}
+
+function pickSuggestedActionTitle(db: Db): string | null {
+  const focusTask = db
+    .prepare(
+      "SELECT title FROM focus_tasks WHERE status = 'active' ORDER BY priority_score DESC, is_urgent DESC, updated_at DESC, rowid DESC LIMIT 1",
+    )
+    .get() as { title: string } | undefined;
+  if (focusTask) return focusTask.title;
+  const action = db
+    .prepare(
+      'SELECT title FROM actions WHERE archived = 0 ORDER BY reward_amount ASC, sort_order ASC, created_at ASC, rowid ASC LIMIT 1',
+    )
+    .get() as { title: string } | undefined;
+  return action?.title ?? null;
+}
+
+function computeRecovery(db: Db, today: string, restDaysUsedThisMonth: number): RecoveryStatus {
+  const latest = computeLatestActivityDate(db);
+  const hasAnyActivity = latest !== null;
+  const daysSinceLastActivity = latest ? Math.max(0, daysBetween(latest, today)) : 0;
+  return {
+    daysSinceLastActivity,
+    needsRecovery: hasAnyActivity && daysSinceLastActivity >= RECOVERY_IDLE_DAYS,
+    restDaysUsedThisMonth,
+    restDaysMaxPerMonth: AUTO_REST_DAYS_PER_MONTH,
+    suggestedActionTitle: pickSuggestedActionTitle(db),
+  };
+}
+
+function computeSyncHealth(db: Db, now: Date): SyncHealthStatus {
+  const lastSyncAt = getSetting(db, LAST_SYNC_AT_SETTING);
+  if (!lastSyncAt) {
+    return { lastSyncAt: null, lastSyncSource: null, stale: false };
+  }
+  const lastSyncSourceRaw = getSetting(db, LAST_SYNC_SOURCE_SETTING);
+  const lastSyncSource = lastSyncSourceRaw && lastSyncSourceRaw.trim() ? lastSyncSourceRaw : null;
+  const parsed = Date.parse(lastSyncAt);
+  const stale = Number.isNaN(parsed)
+    ? true
+    : now.getTime() - parsed > SYNC_STALE_HOURS * 3_600_000;
+  return { lastSyncAt, lastSyncSource, stale };
+}
+
+function computeReflectionSummary(db: Db, today: string): ReflectionSummary {
+  const rows = db
+    .prepare('SELECT status, redeemed_at, reflection_rating FROM wishes')
+    .all() as Array<{ status: string; redeemed_at: string | null; reflection_rating: string | null }>;
+  let worthItCount = 0;
+  let mehCount = 0;
+  let regretCount = 0;
+  let pendingReflectionCount = 0;
+  for (const row of rows) {
+    if (row.reflection_rating === 'worth_it') worthItCount += 1;
+    else if (row.reflection_rating === 'meh') mehCount += 1;
+    else if (row.reflection_rating === 'regret') regretCount += 1;
+    if (row.status === 'redeemed' && row.reflection_rating === null && row.redeemed_at) {
+      const parsed = Date.parse(row.redeemed_at);
+      if (!Number.isNaN(parsed)) {
+        const redeemedDate = todayInShanghai(new Date(parsed));
+        if (daysBetween(redeemedDate, today) >= REFLECTION_PENDING_DAYS) {
+          pendingReflectionCount += 1;
+        }
+      }
+    }
+  }
+  const totalReflected = worthItCount + mehCount + regretCount;
+  const worthItRatePct =
+    totalReflected > 0 ? Math.round((worthItCount / totalReflected) * 100) : null;
+  return {
+    totalReflected,
+    worthItCount,
+    mehCount,
+    regretCount,
+    worthItRatePct,
+    pendingReflectionCount,
+  };
+}
+
 function computeStats(db: Db, today: string, now: Date): GameStats {
   const totalBalanceRow = db.prepare('SELECT COALESCE(SUM(balance), 0) AS total FROM buckets').get() as {
     total: number;
@@ -1224,7 +1477,7 @@ function computeStats(db: Db, today: string, now: Date): GameStats {
   };
   const earnedRow = db
     .prepare(
-      "SELECT COALESCE(SUM(amount_delta), 0) AS total FROM ledger WHERE type IN ('checkin', 'checkin_undo', 'milestone', 'weekly_bonus', 'focus_task', 'revenue', 'escrow_release')",
+      "SELECT COALESCE(SUM(amount_delta), 0) AS total FROM ledger WHERE type IN ('checkin', 'checkin_undo', 'milestone', 'weekly_bonus', 'focus_task', 'revenue', 'revenue_refund', 'escrow_release')",
     )
     .get() as { total: number };
   const redeemedRow = db
@@ -1259,13 +1512,7 @@ function computeStats(db: Db, today: string, now: Date): GameStats {
     checkin_date: string;
   }>;
   const dateSet = new Set(distinctDates.map((row) => row.checkin_date));
-  const yesterday = addDays(today, -1);
-  let cursor: string | null = dateSet.has(today) ? today : dateSet.has(yesterday) ? yesterday : null;
-  let currentStreakDays = 0;
-  while (cursor && dateSet.has(cursor)) {
-    currentStreakDays += 1;
-    cursor = addDays(cursor, -1);
-  }
+  const { currentStreakDays, restDaysUsedThisMonth } = computeStreakProgress(dateSet, today);
 
   const activityStart = addDays(today, -13);
   const activityRows = db
@@ -1299,6 +1546,10 @@ function computeStats(db: Db, today: string, now: Date): GameStats {
     todayCheckinCount: todayRow.count,
     weeklyBonus,
     monthlyBudget: computeMonthlyBudget(db, now),
+    realOutcomes: computeRealOutcomes(db, today),
+    recovery: computeRecovery(db, today, restDaysUsedThisMonth),
+    syncHealth: computeSyncHealth(db, now),
+    reflectionSummary: computeReflectionSummary(db, today),
     redemptionFreezeUntil: getActiveRedemptionFreeze(db, now),
     recentActivity,
   };
@@ -2291,6 +2542,7 @@ export function transferBucket(
 
 export interface CreateWishInput {
   title: string;
+  wishType?: WishType;
   price: number;
   bucketId: string;
   shardsRequired?: number;
@@ -2302,6 +2554,7 @@ export interface CreateWishInput {
 
 export interface UpdateWishInput {
   title?: string;
+  wishType?: WishType;
   price?: number;
   bucketId?: string;
   shardsRequired?: number;
@@ -2321,6 +2574,7 @@ export function createWish(
 ): { wish: WishItem; bootstrap: BootstrapResponse } {
   const now = toDate(nowInput);
   const title = assertNonEmptyTitle(input.title, '心愿名称');
+  const wishType = assertWishType(input.wishType);
   const price = assertInteger(input.price, '价格', 0, 100_000_000);
   const shardsRequired =
     input.shardsRequired === undefined ? 0 : assertInteger(input.shardsRequired, '所需碎片', 0, 10_000);
@@ -2340,8 +2594,8 @@ export function createWish(
     const createdAt = now.toISOString();
     const coolingUntil = addHours(now, coolingHours).toISOString();
     db.prepare(
-      'INSERT INTO wishes (id, title, price, bucket_id, shards_required, cooling_hours, cooling_until, image_url, product_url, note, status, redeemed_at, resisted_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \'pending\', NULL, NULL, ?)',
-    ).run(id, title, price, input.bucketId, shardsRequired, coolingHours, coolingUntil, imageUrl, productUrl, note, createdAt);
+      'INSERT INTO wishes (id, title, wish_type, price, bucket_id, shards_required, cooling_hours, cooling_until, image_url, product_url, note, status, redeemed_at, resisted_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \'pending\', NULL, NULL, ?)',
+    ).run(id, title, wishType, price, input.bucketId, shardsRequired, coolingHours, coolingUntil, imageUrl, productUrl, note, createdAt);
     return {
       wish: mapWish(requireWishRow(db, id)),
       bootstrap: buildBootstrap(db, authRequired, now, verifierEnabled),
@@ -2365,6 +2619,10 @@ export function updateWish(
     }
 
     const title = input.title !== undefined ? assertNonEmptyTitle(input.title, '心愿名称') : existing.title;
+    const wishType =
+      input.wishType !== undefined
+        ? assertWishType(input.wishType)
+        : assertWishType(existing.wish_type);
     const price =
       input.price !== undefined ? assertInteger(input.price, '价格', 0, 100_000_000) : existing.price;
     const bucketId =
@@ -2404,9 +2662,10 @@ export function updateWish(
     }
 
     db.prepare(
-      'UPDATE wishes SET title = ?, price = ?, bucket_id = ?, shards_required = ?, cooling_hours = ?, cooling_until = ?, image_url = ?, product_url = ?, note = ? WHERE id = ?',
+      'UPDATE wishes SET title = ?, wish_type = ?, price = ?, bucket_id = ?, shards_required = ?, cooling_hours = ?, cooling_until = ?, image_url = ?, product_url = ?, note = ? WHERE id = ?',
     ).run(
       title,
+      wishType,
       price,
       bucketId,
       shardsRequired,
@@ -2417,6 +2676,39 @@ export function updateWish(
       note,
       wishId,
     );
+    return {
+      wish: mapWish(requireWishRow(db, wishId)),
+      bootstrap: buildBootstrap(db, authRequired, now, verifierEnabled),
+    };
+  })();
+}
+
+export interface ReflectWishInput {
+  rating: ReflectionRating;
+  note?: string;
+}
+
+export function reflectWish(
+  db: Db,
+  wishId: string,
+  input: ReflectWishInput,
+  nowInput: Date | string = new Date(),
+  authRequired = false,
+  verifierEnabled = false,
+): { wish: WishItem; bootstrap: BootstrapResponse } {
+  const now = toDate(nowInput);
+  if (!REFLECTION_RATINGS.includes(input.rating)) {
+    throw new HttpError(400, 'VALIDATION_ERROR', '反思评价不正确');
+  }
+  const note = assertNote(input.note, 2000);
+  return db.transaction(() => {
+    const wish = requireWishRow(db, wishId);
+    if (wish.status !== 'redeemed') {
+      throw new HttpError(409, 'WISH_NOT_REDEEMED', '只能对已兑换的心愿进行反思');
+    }
+    db.prepare(
+      'UPDATE wishes SET reflection_rating = ?, reflection_note = ?, reflected_at = ? WHERE id = ?',
+    ).run(input.rating, note, now.toISOString(), wishId);
     return {
       wish: mapWish(requireWishRow(db, wishId)),
       bootstrap: buildBootstrap(db, authRequired, now, verifierEnabled),
@@ -3063,6 +3355,7 @@ export function rejectFocusTask(
 }
 
 export interface RevenueInput {
+  externalId?: string | null;
   source: string;
   netRevenue: number;
   commissionRate?: number;
@@ -3078,9 +3371,13 @@ export function recordRevenue(
   nowInput: Date | string = new Date(),
   authRequired = false,
   verifierEnabled = true,
-): { awardedAmount: number; bootstrap: BootstrapResponse } {
+): { ok: true; duplicate: boolean; awardedAmount: number; bootstrap: BootstrapResponse } {
   const now = toDate(nowInput);
   const source = assertRequiredText(input.source, '营收来源', 200);
+  const externalId =
+    input.externalId && input.externalId.trim()
+      ? assertRequiredText(input.externalId, '营收外部 ID', 200)
+      : null;
   if (!Number.isInteger(input.netRevenue) || input.netRevenue < 0 || input.netRevenue > 1_000_000_000_000) {
     throw new HttpError(400, 'VALIDATION_ERROR', '净营收必须是非负整数');
   }
@@ -3097,9 +3394,36 @@ export function recordRevenue(
   const awardedAmount = Math.round(input.netRevenue * commissionRate);
 
   return db.transaction(() => {
+    if (externalId) {
+      const existing = db
+        .prepare('SELECT * FROM revenue_events WHERE source = ? AND external_id = ? LIMIT 1')
+        .get(source, externalId) as RevenueEventRow | undefined;
+      if (existing) {
+        return {
+          ok: true as const,
+          duplicate: true,
+          awardedAmount: 0,
+          bootstrap: buildBootstrap(db, authRequired, now, verifierEnabled),
+        };
+      }
+    }
+
     const bucketId = input.bucketId ? validateBucketRef(db, input.bucketId).id : getDefaultBucketRow(db).id;
     const nowIso = now.toISOString();
     const refId = randomUUID();
+    db.prepare(
+      "INSERT INTO revenue_events (id, source, external_id, event_kind, net_revenue, commission_rate, awarded_amount, bucket_id, summary, created_at) VALUES (?, ?, ?, 'revenue', ?, ?, ?, ?, ?, ?)",
+    ).run(
+      refId,
+      source,
+      externalId,
+      input.netRevenue,
+      commissionRate,
+      awardedAmount,
+      bucketId,
+      summary,
+      nowIso,
+    );
     if (awardedAmount > 0) {
       db.prepare('UPDATE buckets SET balance = balance + ? WHERE id = ?').run(awardedAmount, bucketId);
       insertLedger(db, {
@@ -3126,7 +3450,139 @@ export function recordRevenue(
       now,
     );
     return {
+      ok: true as const,
+      duplicate: false,
       awardedAmount,
+      bootstrap: buildBootstrap(db, authRequired, now, verifierEnabled),
+    };
+  })();
+}
+
+export interface RevenueRefundInput {
+  externalId: string;
+  source: string;
+  refundAmount: number;
+  reason?: string;
+  verifiedBy?: string;
+}
+
+export function refundRevenue(
+  db: Db,
+  input: RevenueRefundInput,
+  nowInput: Date | string = new Date(),
+  authRequired = false,
+  verifierEnabled = true,
+): { ok: true; duplicate: boolean; reversedAmount: number; bootstrap: BootstrapResponse } {
+  const now = toDate(nowInput);
+  const externalId = assertRequiredText(input.externalId, '退款外部 ID', 200);
+  const source = assertRequiredText(input.source, '营收来源', 200);
+  const refundAmount = assertInteger(input.refundAmount, '退款金额', 1, 1_000_000_000_000);
+  const reasonInput = (input.reason ?? '').trim();
+  const reason = reasonInput ? assertNote(reasonInput, 2000) : '';
+  const verifiedBy = assertOptionalVerifiedBy(input.verifiedBy);
+
+  return db.transaction(() => {
+    const existing = db
+      .prepare(
+        "SELECT * FROM revenue_events WHERE source = ? AND external_id = ? AND event_kind = 'refund' LIMIT 1",
+      )
+      .get(source, externalId) as RevenueEventRow | undefined;
+    if (existing) {
+      return {
+        ok: true as const,
+        duplicate: true,
+        reversedAmount: 0,
+        bootstrap: buildBootstrap(db, authRequired, now, verifierEnabled),
+      };
+    }
+
+    const exactRevenue = db
+      .prepare(
+        "SELECT * FROM revenue_events WHERE source = ? AND external_id = ? AND event_kind = 'revenue' LIMIT 1",
+      )
+      .get(source, externalId) as RevenueEventRow | undefined;
+    const originalRevenue =
+      exactRevenue ??
+      (db
+        .prepare(
+          "SELECT * FROM revenue_events WHERE source = ? AND event_kind = 'revenue' ORDER BY created_at DESC, rowid DESC LIMIT 1",
+        )
+        .get(source) as RevenueEventRow | undefined);
+    if (!originalRevenue) {
+      throw new HttpError(404, 'REVENUE_NOT_FOUND', '未找到对应来源的营收记录，无法冲回');
+    }
+
+    const totalAwardedRow = exactRevenue
+      ? ({ total: exactRevenue.awarded_amount } as { total: number })
+      : (db
+          .prepare(
+            "SELECT COALESCE(SUM(awarded_amount), 0) AS total FROM revenue_events WHERE source = ? AND event_kind = 'revenue'",
+          )
+          .get(source) as { total: number });
+    const totalRefundedRow = exactRevenue
+      ? (db
+          .prepare(
+            "SELECT COALESCE(SUM(awarded_amount), 0) AS total FROM revenue_events WHERE source = ? AND external_id = ? AND event_kind = 'refund'",
+          )
+          .get(source, externalId) as { total: number })
+      : (db
+          .prepare(
+            "SELECT COALESCE(SUM(awarded_amount), 0) AS total FROM revenue_events WHERE source = ? AND event_kind = 'refund'",
+          )
+          .get(source) as { total: number });
+    const unreversedAwarded = Math.max(0, totalAwardedRow.total - totalRefundedRow.total);
+
+    const originalBucket = originalRevenue.bucket_id
+      ? findBucketRow(db, originalRevenue.bucket_id)
+      : undefined;
+    const bucket = originalBucket ?? getDefaultBucketRow(db);
+    const reversedAmount = Math.max(0, Math.min(bucket.balance, refundAmount, unreversedAwarded));
+    const nowIso = now.toISOString();
+    const refundId = randomUUID();
+    const summary = reason ? `营收退款冲回：${source}（${reason}）` : `营收退款冲回：${source}`;
+
+    db.prepare(
+      "INSERT INTO revenue_events (id, source, external_id, event_kind, net_revenue, commission_rate, awarded_amount, bucket_id, summary, created_at) VALUES (?, ?, ?, 'refund', ?, ?, ?, ?, ?, ?)",
+    ).run(
+      refundId,
+      source,
+      externalId,
+      refundAmount,
+      originalRevenue?.commission_rate ?? 0,
+      reversedAmount,
+      bucket.id,
+      summary,
+      nowIso,
+    );
+
+    if (reversedAmount > 0) {
+      db.prepare('UPDATE buckets SET balance = balance - ? WHERE id = ?').run(reversedAmount, bucket.id);
+    }
+    insertLedger(db, {
+      type: 'revenue_refund',
+      amountDelta: -reversedAmount,
+      shardsDelta: 0,
+      bucketId: bucket.id,
+      refId: refundId,
+      summary,
+      createdAt: nowIso,
+    });
+    insertVerificationAudit(
+      db,
+      {
+        targetType: 'revenue',
+        targetId: refundId,
+        action: 'refund',
+        evidenceSummary: `${source} · refund=${refundAmount} · reversed=${reversedAmount}`,
+        verifiedBy,
+        note: reason || summary,
+      },
+      now,
+    );
+    return {
+      ok: true as const,
+      duplicate: false,
+      reversedAmount,
       bootstrap: buildBootstrap(db, authRequired, now, verifierEnabled),
     };
   })();
@@ -3183,6 +3639,7 @@ export interface SyncProjectsInput {
   projects: SyncProjectInput[];
   focusTasks?: SyncFocusTaskInput[];
   replaceFocusTasks?: boolean;
+  syncSource?: string;
 }
 
 export function syncProjects(
@@ -3201,6 +3658,9 @@ export function syncProjects(
   const nowIso = now.toISOString();
   const projects = input.projects ?? [];
   const focusTasks = input.focusTasks;
+  const syncSource = input.syncSource
+    ? assertRequiredText(input.syncSource, '同步来源', 200)
+    : 'verifier-sync';
 
   return db.transaction(() => {
     const upsertRadar = db.prepare(`
@@ -3352,6 +3812,9 @@ export function syncProjects(
       }
     }
 
+    setSetting(db, LAST_SYNC_AT_SETTING, nowIso);
+    setSetting(db, LAST_SYNC_SOURCE_SETTING, syncSource);
+
     return {
       ok: true as const,
       syncedProjects: projects.length,
@@ -3362,8 +3825,10 @@ export function syncProjects(
 }
 
 export interface VerifierWishInput {
-  title: string;
-  price: number;
+  title?: string;
+  textOrUrl?: string;
+  wishType?: WishType;
+  price?: number;
   bucketId?: string | null;
   shardsRequired?: number;
   coolingHours?: number;
@@ -3378,34 +3843,75 @@ function autoWishTiers(price: number): { coolingHours: number; shardsRequired: n
   return { coolingHours, shardsRequired };
 }
 
-export function createVerifierWish(
+function fallbackTitleFromInput(textOrUrl: string): string {
+  const extracted = extractFirstHttpUrl(textOrUrl);
+  if (extracted) {
+    const cleaned = extracted
+      .replace(/^https?:\/\//i, '')
+      .replace(/^www\./i, '')
+      .replace(/\/+$/, '');
+    return (cleaned || extracted).slice(0, 200);
+  }
+  const cleaned = textOrUrl.replace(/\s+/g, ' ').trim();
+  return (cleaned || '心愿').slice(0, 200);
+}
+
+export async function createVerifierWish(
   db: Db,
   input: VerifierWishInput,
   nowInput: Date | string = new Date(),
   authRequired = false,
   verifierEnabled = true,
-): { wish: WishItem; bootstrap: BootstrapResponse } {
-  const tiers = autoWishTiers(input.price);
+  linkOptions?: LinkParserOptions,
+): Promise<{ wish: WishItem; bootstrap: BootstrapResponse }> {
+  const now = toDate(nowInput);
+  const textOrUrl = (input.textOrUrl ?? '').trim();
+  const providedTitle = (input.title ?? '').trim();
+  const needsTitle = providedTitle.length === 0;
+  const needsPrice = input.price === undefined || input.price === null;
+
+  if (needsTitle && !textOrUrl) {
+    throw new HttpError(400, 'VALIDATION_ERROR', '心愿名称不能为空');
+  }
+
+  let parsed: ParsedWishLinkResponse | null = null;
+  if (textOrUrl && (needsTitle || needsPrice)) {
+    try {
+      parsed = await parseWishLink(textOrUrl, linkOptions);
+    } catch {
+      parsed = null;
+    }
+  }
+
+  const extractedUrl = textOrUrl ? extractFirstHttpUrl(textOrUrl) ?? '' : '';
+  const title = needsTitle
+    ? parsed?.title || fallbackTitleFromInput(textOrUrl)
+    : providedTitle;
+  const price = input.price ?? parsed?.price ?? 0;
+  const wishType = assertWishType(input.wishType);
+  const tiers = autoWishTiers(price);
   const bucketId = input.bucketId && input.bucketId.trim() ? input.bucketId : getDefaultBucketRow(db).id;
   return createWish(
     db,
     {
-      title: input.title,
-      price: input.price,
+      title,
+      wishType,
+      price,
       bucketId,
       shardsRequired: input.shardsRequired ?? tiers.shardsRequired,
       coolingHours: input.coolingHours ?? tiers.coolingHours,
-      imageUrl: input.imageUrl,
-      productUrl: input.productUrl,
+      imageUrl: input.imageUrl ?? parsed?.imageUrl ?? '',
+      productUrl: input.productUrl ?? parsed?.productUrl ?? extractedUrl,
       note: input.note,
     },
-    nowInput,
+    now,
     authRequired,
     verifierEnabled,
   );
 }
 
 export interface UntrackedSpendInput {
+  externalId?: string | null;
   amount: number;
   summary: string;
   occurredDate?: string | null;
@@ -3418,9 +3924,13 @@ export function auditUntrackedSpend(
   nowInput: Date | string = new Date(),
   authRequired = false,
   verifierEnabled = true,
-): { record: UntrackedSpendRecord; bootstrap: BootstrapResponse } {
+): { ok: true; duplicate: boolean; record: UntrackedSpendRecord; bootstrap: BootstrapResponse } {
   const now = toDate(nowInput);
   const today = todayInShanghai(now);
+  const externalId =
+    input.externalId && input.externalId.trim()
+      ? assertRequiredText(input.externalId, '未入账外部 ID', 200)
+      : null;
   const amount = assertInteger(input.amount, '未入账金额', 0, 1_000_000_000);
   const summary = assertRequiredText(input.summary, '未入账说明', 2000);
   const occurredDate = (input.occurredDate ?? '').trim() || today;
@@ -3438,10 +3948,24 @@ export function auditUntrackedSpend(
   const freezeUntil = addHours(now, freezeHours).toISOString();
 
   return db.transaction(() => {
+    if (externalId) {
+      const existing = db
+        .prepare('SELECT * FROM untracked_spends WHERE external_id = ? LIMIT 1')
+        .get(externalId) as UntrackedSpendRow | undefined;
+      if (existing) {
+        return {
+          ok: true as const,
+          duplicate: true,
+          record: mapUntrackedSpend(existing),
+          bootstrap: buildBootstrap(db, authRequired, now, verifierEnabled),
+        };
+      }
+    }
+
     const id = randomUUID();
     db.prepare(
-      'INSERT INTO untracked_spends (id, amount, summary, occurred_date, freeze_until, created_at) VALUES (?, ?, ?, ?, ?, ?)',
-    ).run(id, amount, summary, occurredDate, freezeUntil, nowIso);
+      'INSERT INTO untracked_spends (id, external_id, amount, summary, occurred_date, freeze_until, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    ).run(id, externalId, amount, summary, occurredDate, freezeUntil, nowIso);
 
     let effectiveFreeze = freezeUntil;
     const existingRaw = getSetting(db, REDEMPTION_FREEZE_SETTING);
@@ -3465,6 +3989,8 @@ export function auditUntrackedSpend(
       now,
     );
     return {
+      ok: true as const,
+      duplicate: false,
       record: mapUntrackedSpend(requireUntrackedSpendRow(db, id)),
       bootstrap: buildBootstrap(db, authRequired, now, verifierEnabled),
     };

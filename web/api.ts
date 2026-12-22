@@ -5,6 +5,8 @@ import type {
   FocusTask,
   Milestone,
   MilestoneCompleteResponse,
+  ParsedWishLinkResponse,
+  ReflectionRating,
   WeightLogMutationResponse,
 } from "../shared/types";
 
@@ -103,8 +105,8 @@ export const exportApi = {
 
 export const rest = {
   bootstrap: () => api.get<BootstrapResponse>("/api/bootstrap"),
-  checkin: (actionId: string) =>
-    api.post<CheckinMutationResponse>(`/api/actions/${encodeURIComponent(actionId)}/checkin`, {}),
+  checkin: (actionId: string, body: { date?: string; note?: string } = {}) =>
+    api.post<CheckinMutationResponse>(`/api/actions/${encodeURIComponent(actionId)}/checkin`, body),
   undoCheckin: (checkinId: string) => api.delete<{ ok: true; bootstrap: BootstrapResponse }>(
     `/api/checkins/${encodeURIComponent(checkinId)}`,
   ),
@@ -135,5 +137,12 @@ export const rest = {
     api.post<{ wish: import("../shared/types").WishItem; bootstrap: BootstrapResponse }>(
       `/api/wishes/${encodeURIComponent(wishId)}/resist`,
       {},
+    ),
+  parseWishLink: (textOrUrl: string) =>
+    api.post<ParsedWishLinkResponse>("/api/wishes/parse-link", { textOrUrl }),
+  reflectWish: (wishId: string, body: { rating: ReflectionRating; note?: string }) =>
+    api.post<{ wish: import("../shared/types").WishItem; bootstrap: BootstrapResponse }>(
+      `/api/wishes/${encodeURIComponent(wishId)}/reflect`,
+      body,
     ),
 };
