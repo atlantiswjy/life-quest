@@ -200,7 +200,12 @@ def _sync_project_records() -> list[dict[str, Any]]:
         if process.returncode != 0:
             return []
         value = json.loads(process.stdout.strip())
-        raw = value.get("projects", value.get("data", [])) if isinstance(value, dict) else []
+        if isinstance(value, list):
+            raw = value
+        elif isinstance(value, dict):
+            raw = value.get("projects", value.get("data", []))
+        else:
+            raw = []
         return [item for item in raw if isinstance(item, dict)] if isinstance(raw, list) else []
     except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
         return []

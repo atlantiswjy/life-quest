@@ -80,6 +80,33 @@ class SilentSyncTests(unittest.TestCase):
         self.assertGreaterEqual(age_days, 29)
         self.assertLess(age_days, 31)
 
+    def test_list_projects_top_level_array_and_local_repo_activity(self) -> None:
+        list_response = [
+            {
+                "id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                "title": "Sample Repo",
+                "status": "in_progress",
+                "local_paths": [],
+            }
+        ]
+        board = {
+            "projects": [
+                {
+                    "title": "Sample Repo",
+                    "status": "in_progress",
+                    "local_paths": [],
+                    "by_status": {"in_progress": 1},
+                }
+            ]
+        }
+        recent_iso = iso_days_ago(1)
+        with patch("silent_sync.latest_repo_activity_iso", return_value=recent_iso):
+            payload = silent_sync.build_payload(board, list_response, [])
+
+        project = payload["projects"][0]
+        self.assertEqual(project["externalId"], "multica:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+        self.assertEqual(project["lastActivityAt"], recent_iso)
+
 
 class OutboxTests(unittest.TestCase):
     def test_flush_outbox_posts_sync_and_events(self) -> None:

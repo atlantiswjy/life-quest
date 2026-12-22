@@ -33,7 +33,7 @@ SYNC_SOURCE = "silent-sync-v3"
 DEFAULT_HEARTBEAT_DAYS = 30
 
 
-def run_sync_command(script: str, command: str) -> dict[str, Any]:
+def run_sync_command(script: str, command: str) -> Any:
     process = subprocess.run(
         [sys.executable, "-X", "utf8", script, command],
         capture_output=True,
@@ -49,23 +49,45 @@ def run_sync_command(script: str, command: str) -> dict[str, Any]:
     try:
         parsed = json.loads(output)
     except json.JSONDecodeError as error:
-        start = output.find("{")
-        end = output.rfind("}")
-        if start < 0 or end <= start:
+        obj_start, obj_end = output.find("{"), output.rfind("}")
+        arr_start, arr_end = output.find("["), output.rfind("]")
+        candidates: list[str] = []
+        if arr_start >= 0 and arr_end > arr_start:
+            candidates.append(output[arr_start : arr_end + 1])
+        if obj_start >= 0 and obj_end > obj_start:
+            candidates.append(output[obj_start : obj_end + 1])
+        candidates.sort(key=len, reverse=True)
+        parsed = None
+        for snippet in candidates:
+            try:
+                parsed = json.loads(snippet)
+                break
+            except json.JSONDecodeError:
+                continue
+        if parsed is None:
             raise RuntimeError(f"{command} returned invalid JSON") from error
-        parsed = json.loads(output[start : end + 1])
-    if not isinstance(parsed, dict):
-        raise RuntimeError(f"{command} must return a JSON object")
+    if not isinstance(parsed, (dict, list)):
+        raise RuntimeError(f"{command} must return a JSON object or array")
     return parsed
 
 
-def project_list(response: dict[str, Any]) -> list[dict[str, Any]]:
-    raw = response.get("projects", response.get("data", []))
+def project_list(response: Any) -> list[dict[str, Any]]:
+    if isinstance(response, list):
+        raw = response
+    elif isinstance(response, dict):
+        raw = response.get("projects", response.get("data", []))
+    else:
+        raw = []
     return [item for item in raw if isinstance(item, dict)] if isinstance(raw, list) else []
 
 
-def board_project_list(response: dict[str, Any]) -> list[dict[str, Any]]:
-    raw = response.get("projects", response.get("board", response.get("data", [])))
+def board_project_list(response: Any) -> list[dict[str, Any]]:
+    if isinstance(response, list):
+        raw = response
+    elif isinstance(response, dict):
+        raw = response.get("projects", response.get("board", response.get("data", [])))
+    else:
+        raw = []
     return [item for item in raw if isinstance(item, dict)] if isinstance(raw, list) else []
 
 
@@ -275,7 +297,7 @@ def _thread_boost(project: dict[str, Any], threads: list[dict[str, Any]]) -> tup
     return min(35, boost), urgent, matched
 
 
-def build_payload(board: dict[str, Any], list_response: dict[str, Any], threads: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+def build_payload(board: Any, list_response: Any, threads: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     threads = threads or []
     now = datetime.now(timezone.utc)
     fallback_activity = (now - timedelta(days=30)).isoformat()
@@ -302,7 +324,7 @@ def build_payload(board: dict[str, Any], list_response: dict[str, Any], threads:
         local_activity = latest_repo_activity_iso(local_paths)
         updated_at = matched.get("updated_at") or matched.get("updatedAt") if matched else None
         updated_at = project.get("updated_at") or project.get("updatedAt") or updated_at
-        last_activity = local_activity or str(updated_at) if updated_at else None
+        last_activity = local_activity or (str(updated_at) if updated_at else None)
         last_activity = last_activity or fallback_activity
         last_activity_dt = _safe_datetime(last_activity)
         if last_activity_dt is None:
@@ -312,22 +334,22 @@ def build_payload(board: dict[str, Any], list_response: dict[str, Any], threads:
 
         summary_parts: list[str] = []
         if in_review:
-            summary_parts.append(f"{in_review} in review")
+            summary_parts.append(f"{in_review} 项待验收")
         if in_progress or todo:
-            summary_parts.append(f"{in_progress + todo} in progress")
+            summary_parts.append(f"{in_progress + todo} 项进行中")
         if backlog:
-            summary_parts.append(f"{backlog} in backlog")
+            summary_parts.append(f"{backlog} 项待办")
         if blocked:
-            summary_parts.append(f"{blocked} blocked")
-        summary = " · ".join(summary_parts) if summary_parts else "No accumulated work"
+            summary_parts.append(f"{blocked} 项待拍板")
+        summary = " · ".join(summary_parts) if summary_parts else "暂无积压事项"
 
         next_action = ""
         if in_review:
-            next_action = f"Review and close an item in {title}"
+            next_action = f"验收并收口「{title}」待审核事项"
         elif in_progress or todo:
-            next_action = f"Advance the current work item in {title}"
+            next_action = f"推进「{title}」当前进行中的任务"
         elif backlog and status == "active":
-            next_action = f"Start a 15-minute next step in {title}"
+            next_action = f"启动「{title}」15 分钟最小一步"
 
         external_id = _stable_external_id(project, matched)
         radar_projects.append(
@@ -370,12 +392,12 @@ def build_payload(board: dict[str, Any], list_response: dict[str, Any], threads:
             base_reward = 80 if category == "ops" else 60
             starter_bonus = 15 if is_urgent else 0
             reason = (
-                f"Idle for {days_idle} days; start a focused 15-minute step"
+                f"已静置 {days_idle} 天，先推 15 分钟最小一步"
                 if days_idle >= heartbeat
                 else summary
             )
             if thread_matched:
-                reason = f"Active T3 thread linked to this project; {reason}"
+                reason = f"近期有活跃会话关联；{reason}"
             focus_candidates.append(
                 {
                     "externalId": f"focus:{external_id}",
