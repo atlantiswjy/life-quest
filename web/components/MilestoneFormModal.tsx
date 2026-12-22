@@ -30,6 +30,7 @@ export function MilestoneFormModal({
   const [isMajor, setIsMajor] = useState(milestone?.isMajor ?? false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const rewardsLocked = data.verifierEnabled;
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
@@ -104,6 +105,7 @@ export function MilestoneFormModal({
               min={0}
               step={1}
               value={rewardShards}
+              disabled={rewardsLocked}
               onChange={(event) => setRewardShards(event.target.value)}
             />
           </Field>
@@ -114,10 +116,14 @@ export function MilestoneFormModal({
               min={0}
               step={1}
               value={rewardAmount}
+              disabled={rewardsLocked}
               onChange={(event) => setRewardAmount(event.target.value)}
             />
           </Field>
         </div>
+        {rewardsLocked && (
+          <p className="text-xs text-stone-400 dark:text-slate-500">奖励额度由规则锁定</p>
+        )}
         <Field label="奖金存入">
           <select value={rewardBucketId} onChange={(event) => setRewardBucketId(event.target.value)} className="input">
             {buckets.map((bucket: Bucket) => (

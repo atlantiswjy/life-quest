@@ -167,6 +167,21 @@ export function SettingsDrawer({ onClose }: { onClose: () => void }) {
         </header>
 
         <div className="px-5 pt-4">
+          <div className="mb-3 flex flex-wrap items-center gap-2">
+            <span
+              className={cn(
+                "chip",
+                data.verifierEnabled
+                  ? "bg-violet-100 text-violet-700 dark:bg-violet-500/20 dark:text-violet-300"
+                  : "bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300",
+              )}
+            >
+              {data.verifierEnabled ? "独立裁判模式已开启" : "自助模式"}
+            </span>
+            <span className="chip bg-stone-100 text-stone-600 dark:bg-slate-700/70 dark:text-slate-300">
+              {yuan(data.stats.monthlyBudget?.baseBudgetCap ?? 1000)}/月 + 营收抽成
+            </span>
+          </div>
           <Segmented
             value={section}
             onChange={setSection}
@@ -338,6 +353,10 @@ function LedgerIcon({ type }: { type: LedgerType }) {
     weekly_bonus: "bg-amber-100 text-amber-600 dark:bg-amber-400/15 dark:text-amber-300",
     transfer: "bg-sky-100 text-sky-600 dark:bg-sky-500/15 dark:text-sky-300",
     redeem: "bg-stone-200 text-stone-600 dark:bg-slate-700 dark:text-slate-300",
+    focus_task: "bg-indigo-100 text-indigo-600 dark:bg-indigo-500/15 dark:text-indigo-300",
+    revenue: "bg-teal-100 text-teal-600 dark:bg-teal-500/15 dark:text-teal-300",
+    escrow_release: "bg-amber-100 text-amber-700 dark:bg-amber-400/15 dark:text-amber-300",
+    overflow_shard: "bg-violet-100 text-violet-700 dark:bg-violet-500/20 dark:text-violet-300",
   };
   const labels: Record<LedgerType, string> = {
     checkin: "打卡",
@@ -346,6 +365,10 @@ function LedgerIcon({ type }: { type: LedgerType }) {
     weekly_bonus: "周奖",
     transfer: "划转",
     redeem: "兑换",
+    focus_task: "重点",
+    revenue: "营收",
+    escrow_release: "解冻",
+    overflow_shard: "超额",
   };
   return <span className={cn("grid size-9 shrink-0 place-items-center rounded-xl text-[11px] font-bold", palette[type])}>{labels[type]}</span>;
 }

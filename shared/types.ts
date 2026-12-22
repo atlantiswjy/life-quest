@@ -2,13 +2,22 @@ export type BucketColor = 'amber' | 'indigo' | 'emerald' | 'rose' | 'sky' | 'vio
 export type GoalCategory = 'weight' | 'project' | 'habit';
 export type GoalStatus = 'active' | 'completed' | 'archived';
 export type WishStatus = 'pending' | 'redeemed' | 'resisted';
+export type ReviewStatus = 'idle' | 'pending_review' | 'approved' | 'rejected';
+export type WeightVerificationStatus = 'pending' | 'verified' | 'rejected';
+export type RadarCategory = 'urgent' | 'ops' | 'dev' | 'creative' | 'life';
+export type RadarStatus = 'active' | 'waiting' | 'paused' | 'done';
+export type RadarHealth = 'fresh' | 'attention' | 'quiet';
 export type LedgerType =
   | 'checkin'
   | 'checkin_undo'
   | 'milestone'
   | 'weekly_bonus'
   | 'transfer'
-  | 'redeem';
+  | 'redeem'
+  | 'focus_task'
+  | 'revenue'
+  | 'escrow_release'
+  | 'overflow_shard';
 
 export interface Bucket {
   id: string;
@@ -33,6 +42,11 @@ export interface Milestone {
   isMajor: boolean;
   completed: boolean;
   completedAt: string | null;
+  reviewStatus: ReviewStatus;
+  submittedAt: string | null;
+  submissionNote: string;
+  evidenceUrl: string;
+  reviewNote: string;
   sortOrder: number;
 }
 
@@ -92,6 +106,11 @@ export interface WeightLog {
   logDate: string; // YYYY-MM-DD in Asia/Shanghai
   weightKg: number;
   note: string;
+  hasPhoto: boolean;
+  photoUrl: string | null;
+  verificationStatus: WeightVerificationStatus;
+  reviewNote: string;
+  verifiedAt: string | null;
   createdAt: string;
 }
 
@@ -109,6 +128,67 @@ export interface WishItem {
   status: WishStatus;
   redeemedAt: string | null;
   resistedAt: string | null;
+  createdAt: string;
+}
+
+export interface FocusTask {
+  id: string;
+  externalId: string;
+  projectExternalId: string | null;
+  projectTitle: string;
+  title: string;
+  priorityScore: number;
+  isUrgent: boolean;
+  dueAt: string | null;
+  baseRewardAmount: number;
+  starterBonusAmount: number;
+  rewardShards: number;
+  bucketId: string;
+  source: string;
+  reason: string;
+  status: 'active' | 'pending_review' | 'completed' | 'archived';
+  submittedAt: string | null;
+  submissionNote: string;
+  evidenceUrl: string;
+  reviewNote: string;
+  completedAt: string | null;
+  updatedAt: string;
+}
+
+export interface RadarProject {
+  id: string;
+  externalId: string;
+  title: string;
+  category: RadarCategory;
+  status: RadarStatus;
+  heartbeatDays: number;
+  daysSinceActivity: number;
+  health: RadarHealth;
+  lastActivityAt: string;
+  summary: string;
+  nextAction: string;
+  sourceUrl: string;
+  updatedAt: string;
+}
+
+export interface EscrowReward {
+  id: string;
+  sourceType: 'milestone' | 'focus_task';
+  refId: string;
+  summary: string;
+  amount: number;
+  bucketId: string;
+  releaseAt: string;
+  releasedAt: string | null;
+  createdAt: string;
+}
+
+export interface UntrackedSpendRecord {
+  id: string;
+  amount: number;
+  summary: string;
+  occurredDate: string;
+  freezeUntil: string;
   createdAt: string;
 }
 
@@ -137,8 +217,18 @@ export interface WeeklyBonusStatus {
   claimed: boolean;
 }
 
+export interface MonthlyBudgetStatus {
+  monthKey: string; // YYYY-MM in Asia/Shanghai
+  baseBudgetCap: number; // default 1000 CNY/month
+  baseEarned: number; // base rewards earned this month (capped into cash, overflow -> shards)
+  revenueEarned: number; // revenue commission earned this month (independent of base cap)
+  overflowCredit: number; // accumulated overflow towards next bonus shard (1 shard per 150)
+  overflowShardStep: number; // 150
+}
+
 export interface GameStats {
   totalBalance: number;
+  escrowBalance: number;
   shardsBalance: number;
   totalEarned: number;
   totalRedeemedAmount: number;
@@ -149,6 +239,8 @@ export interface GameStats {
   todayEarned: number;
   todayCheckinCount: number;
   weeklyBonus: WeeklyBonusStatus;
+  monthlyBudget: MonthlyBudgetStatus;
+  redemptionFreezeUntil: string | null;
   recentActivity: DailyActivityPoint[];
 }
 
@@ -156,9 +248,14 @@ export interface BootstrapResponse {
   today: string; // YYYY-MM-DD in Asia/Shanghai
   serverTime: string; // ISO
   authRequired: boolean;
+  verifierEnabled: boolean;
   buckets: Bucket[];
   goals: Goal[];
   actions: ActionItem[];
+  focusTasks: FocusTask[];
+  radarProjects: RadarProject[];
+  unreleasedEscrow: EscrowReward[];
+  untrackedSpends: UntrackedSpendRecord[];
   wishes: WishItem[];
   weightLogs: WeightLog[];
   recentCheckins: CheckinRecord[];

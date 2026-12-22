@@ -62,6 +62,11 @@ CREATE TABLE IF NOT EXISTS milestones (
   is_major INTEGER NOT NULL DEFAULT 0,
   completed INTEGER NOT NULL DEFAULT 0,
   completed_at TEXT,
+  review_status TEXT NOT NULL DEFAULT 'idle',
+  submitted_at TEXT,
+  submission_note TEXT NOT NULL DEFAULT '',
+  evidence_url TEXT NOT NULL DEFAULT '',
+  review_note TEXT NOT NULL DEFAULT '',
   sort_order INTEGER NOT NULL DEFAULT 0
 );
 
@@ -94,6 +99,12 @@ CREATE TABLE IF NOT EXISTS weight_logs (
   weight_kg REAL NOT NULL CHECK (weight_kg >= 0),
   note TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
+  photo_path TEXT,
+  photo_sha256 TEXT,
+  photo_mime TEXT,
+  verification_status TEXT NOT NULL DEFAULT 'verified',
+  review_note TEXT NOT NULL DEFAULT '',
+  verified_at TEXT,
   UNIQUE (goal_id, log_date)
 );
 
@@ -116,7 +127,7 @@ CREATE TABLE IF NOT EXISTS wishes (
 
 CREATE TABLE IF NOT EXISTS ledger (
   id TEXT PRIMARY KEY,
-  type TEXT NOT NULL CHECK (type IN ('checkin', 'checkin_undo', 'milestone', 'weekly_bonus', 'transfer', 'redeem')),
+  type TEXT NOT NULL CHECK (type IN ('checkin', 'checkin_undo', 'milestone', 'weekly_bonus', 'transfer', 'redeem', 'focus_task', 'revenue', 'escrow_release', 'overflow_shard')),
   amount_delta INTEGER NOT NULL DEFAULT 0,
   shards_delta INTEGER NOT NULL DEFAULT 0,
   bucket_id TEXT REFERENCES buckets(id) ON DELETE SET NULL,
@@ -132,16 +143,151 @@ CREATE TABLE IF NOT EXISTS weekly_bonuses (
   claimed_at TEXT NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_checkins_action_date ON checkins (action_id, checkin_date);
-CREATE INDEX IF NOT EXISTS idx_checkins_date ON checkins (checkin_date);
-CREATE INDEX IF NOT EXISTS idx_weight_logs_goal_date ON weight_logs (goal_id, log_date);
-CREATE INDEX IF NOT EXISTS idx_milestones_goal ON milestones (goal_id);
-CREATE INDEX IF NOT EXISTS idx_ledger_created ON ledger (created_at);
-CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions (expires_at);
+CREATE TABLE IF NOT EXISTS focus_tasks (
+  id TEXT PRIMARY KEY,
+  external_id TEXT NOT NULL,
+  project_external_id TEXT,
+  project_title TEXT NOT NULL DEFAULT '',
+  title TEXT NOT NULL,
+  priority_score REAL NOT NULL DEFAULT 0,
+  is_urgent INTEGER NOT NULL DEFAULT 0,
+  due_at TEXT,
+  base_reward_amount INTEGER NOT NULL DEFAULT 0 CHECK (base_reward_amount >= 0),
+  starter_bonus_amount INTEGER NOT NULL DEFAULT 0 CHECK (starter_bonus_amount >= 0),
+  reward_shards INTEGER NOT NULL DEFAULT 0 CHECK (reward_shards >= 0),
+  bucket_id TEXT NOT NULL REFERENCES buckets(id),
+  source TEXT NOT NULL DEFAULT '',
+  reason TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'pending_review', 'completed', 'archived')),
+  submitted_at TEXT,
+  submission_note TEXT NOT NULL DEFAULT '',
+  evidence_url TEXT NOT NULL DEFAULT '',
+  review_note TEXT NOT NULL DEFAULT '',
+  completed_at TEXT,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS radar_projects (
+  id TEXT PRIMARY KEY,
+  external_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  category TEXT NOT NULL DEFAULT 'ops',
+  status TEXT NOT NULL DEFAULT 'active',
+  heartbeat_days INTEGER NOT NULL DEFAULT 7 CHECK (heartbeat_days >= 1),
+  days_since_activity INTEGER NOT NULL DEFAULT 0 CHECK (days_since_activity >= 0),
+  health TEXT NOT NULL DEFAULT 'fresh',
+  last_activity_at TEXT NOT NULL,
+  summary TEXT NOT NULL DEFAULT '',
+  next_action TEXT NOT NULL DEFAULT '',
+  source_url TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS escrow_rewards (
+  id TEXT PRIMARY KEY,
+  source_type TEXT NOT NULL CHECK (source_type IN ('milestone', 'focus_task')),
+  ref_id TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  amount INTEGER NOT NULL CHECK (amount >= 0),
+  bucket_id TEXT NOT NULL REFERENCES buckets(id),
+  release_at TEXT NOT NULL,
+  released_at TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS verification_audits (
+  id TEXT PRIMARY KEY,
+  target_type TEXT NOT NULL,
+  target_id TEXT NOT NULL,
+  action TEXT NOT NULL,
+  evidence_type TEXT NOT NULL DEFAULT '',
+  evidence_summary TEXT NOT NULL DEFAULT '',
+  evidence_hash TEXT NOT NULL DEFAULT '',
+  verified_by TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS untracked_spends (
+  id TEXT PRIMARY KEY,
+  amount INTEGER NOT NULL CHECK (amount >= 0),
+  summary TEXT NOT NULL DEFAULT '',
+  occurred_date TEXT NOT NULL,
+  freeze_until TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
 `;
+
+function getTableColumns(db: Db, table: string): Set<string> {
+  const rows = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+  return new Set(rows.map((row) => row.name));
+}
+
+function ensureColumn(db: Db, table: string, column: string, definition: string): void {
+  const columns = getTableColumns(db, table);
+  if (columns.has(column)) return;
+  db.exec(`ALTER TABLE ${table} ADD COLUMN ${definition}`);
+}
+
+function migrateLedgerTypes(db: Db): void {
+  const row = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ledger'")
+    .get() as { sql: string | null } | undefined;
+  const sql = row?.sql ?? '';
+  const requiredTypes = ['checkin', 'checkin_undo', 'milestone', 'weekly_bonus', 'transfer', 'redeem', 'focus_task', 'revenue', 'escrow_release', 'overflow_shard'];
+  if (requiredTypes.every((type) => sql.includes(`'${type}'`))) return;
+
+  db.transaction(() => {
+    db.exec('DROP TABLE IF EXISTS ledger_v2');
+    db.exec(`
+      CREATE TABLE ledger_v2 (
+        id TEXT PRIMARY KEY,
+        type TEXT NOT NULL CHECK (type IN ('checkin', 'checkin_undo', 'milestone', 'weekly_bonus', 'transfer', 'redeem', 'focus_task', 'revenue', 'escrow_release', 'overflow_shard')),
+        amount_delta INTEGER NOT NULL DEFAULT 0,
+        shards_delta INTEGER NOT NULL DEFAULT 0,
+        bucket_id TEXT REFERENCES buckets(id) ON DELETE SET NULL,
+        ref_id TEXT,
+        summary TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+    `);
+    db.exec(`
+      INSERT INTO ledger_v2 (id, type, amount_delta, shards_delta, bucket_id, ref_id, summary, created_at)
+      SELECT id, type, amount_delta, shards_delta, bucket_id, ref_id, summary, created_at FROM ledger;
+    `);
+    db.exec('DROP TABLE ledger');
+    db.exec('ALTER TABLE ledger_v2 RENAME TO ledger');
+  })();
+}
 
 export function migrate(db: Db): void {
   db.exec(SCHEMA_SQL);
+  ensureColumn(db, 'milestones', 'review_status', "review_status TEXT NOT NULL DEFAULT 'idle'");
+  ensureColumn(db, 'milestones', 'submitted_at', 'submitted_at TEXT');
+  ensureColumn(db, 'milestones', 'submission_note', "submission_note TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, 'milestones', 'evidence_url', "evidence_url TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, 'milestones', 'review_note', "review_note TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, 'weight_logs', 'photo_path', 'photo_path TEXT');
+  ensureColumn(db, 'weight_logs', 'photo_sha256', 'photo_sha256 TEXT');
+  ensureColumn(db, 'weight_logs', 'photo_mime', 'photo_mime TEXT');
+  ensureColumn(db, 'weight_logs', 'verification_status', "verification_status TEXT NOT NULL DEFAULT 'verified'");
+  ensureColumn(db, 'weight_logs', 'review_note', "review_note TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, 'weight_logs', 'verified_at', 'verified_at TEXT');
+  migrateLedgerTypes(db);
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_checkins_action_date ON checkins (action_id, checkin_date);
+    CREATE INDEX IF NOT EXISTS idx_checkins_date ON checkins (checkin_date);
+    CREATE INDEX IF NOT EXISTS idx_weight_logs_goal_date ON weight_logs (goal_id, log_date);
+    CREATE INDEX IF NOT EXISTS idx_milestones_goal ON milestones (goal_id);
+    CREATE INDEX IF NOT EXISTS idx_ledger_created ON ledger (created_at);
+    CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions (expires_at);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_weight_logs_photo_sha ON weight_logs (photo_sha256) WHERE photo_sha256 IS NOT NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_focus_tasks_external ON focus_tasks (external_id);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_radar_projects_external ON radar_projects (external_id);
+    CREATE INDEX IF NOT EXISTS idx_escrow_unreleased ON escrow_rewards (released_at, release_at);
+    CREATE INDEX IF NOT EXISTS idx_verification_audits_target ON verification_audits (target_type, target_id);
+    CREATE INDEX IF NOT EXISTS idx_untracked_spends_created ON untracked_spends (created_at);
+  `);
 }
 
 export interface OpenDatabaseOptions {
@@ -215,7 +361,7 @@ export function seedDefaults(db: Db, now: Date = new Date()): boolean {
     );
     insertMilestone.run('milestone-weight-72', 'goal-weight-demo', '阶段一：稳定在 72kg', 72, 1, 100, 'general', 0, 0);
     insertMilestone.run('milestone-weight-70', 'goal-weight-demo', '阶段二：稳定在 70kg', 70, 2, 150, 'general', 0, 1);
-    insertMilestone.run('milestone-weight-68', 'goal-weight-demo', '阶段三：稳定在 68kg', 68, 3, 300, 'general', 1, 2);
+    insertMilestone.run('milestone-weight-68', 'goal-weight-demo', '阶段三：稳定在 68kg', 68, 3, 200, 'general', 1, 2);
 
     insertGoal.run(
       'goal-project-demo',
@@ -230,12 +376,12 @@ export function seedDefaults(db: Db, now: Date = new Date()): boolean {
       1,
       createdAt,
     );
-    insertMilestone.run('milestone-project-scope', 'goal-project-demo', '明确目标与范围', null, 1, 50, 'general', 0, 0);
+    insertMilestone.run('milestone-project-scope', 'goal-project-demo', '明确目标与范围', null, 1, 80, 'general', 0, 0);
     insertMilestone.run('milestone-project-build', 'goal-project-demo', '完成核心功能开发', null, 2, 100, 'general', 0, 1);
     insertMilestone.run('milestone-project-launch', 'goal-project-demo', '上线并复盘', null, 3, 200, 'general', 1, 2);
 
     insertAction.run('action-morning-move', 'goal-weight-demo', '晨间运动 30 分钟', 15, 'general', 1, 0, createdAt);
-    insertAction.run('action-core-project', 'goal-project-demo', '推进核心项目 1 小时', 20, 'general', 2, 1, createdAt);
+    insertAction.run('action-core-project', 'goal-project-demo', '推进核心项目 1 小时', 15, 'general', 2, 1, createdAt);
     insertAction.run('action-healthy-meal', 'goal-weight-demo', '健康饮食打卡', 10, 'lifestyle', 2, 2, createdAt);
   });
 

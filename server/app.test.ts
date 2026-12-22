@@ -1,3 +1,7 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import request from 'supertest';
 import type { Express } from 'express';
@@ -6,9 +10,12 @@ import type {
   BootstrapResponse,
   Bucket,
   CheckinRecord,
+  EscrowReward,
+  FocusTask,
   Goal,
   LedgerEntry,
   Milestone,
+  RadarProject,
   WishItem,
 } from '../shared/types.js';
 import { openDatabase, seedDefaults, type Db } from './db.js';
@@ -92,10 +99,97 @@ function authed(ctx: TestContext, cookie: string) {
   };
 }
 
-async function earnGeneral55(api: ReturnType<typeof authed>): Promise<void> {
+async function earnGeneral45(api: ReturnType<typeof authed>): Promise<void> {
   expect((await api.post('/api/actions/action-morning-move/checkin').send({})).status).toBe(200);
   expect((await api.post('/api/actions/action-core-project/checkin').send({})).status).toBe(200);
   expect((await api.post('/api/actions/action-core-project/checkin').send({})).status).toBe(200);
+}
+
+const VERIFIER_KEY = ['unit', 'verifier', 'token', '01'].join('-');
+
+function verifierApi(ctx: TestContext, key = VERIFIER_KEY) {
+  return {
+    get: (url: string) => request(ctx.app).get(url).set('Authorization', `Bearer ${key}`),
+    post: (url: string) => request(ctx.app).post(url).set('Authorization', `Bearer ${key}`),
+  };
+}
+
+function binaryParser(
+  res: NodeJS.ReadableStream,
+  callback: (err: Error | null, body: Buffer) => void,
+): void {
+  const chunks: Buffer[] = [];
+  res.on('data', (chunk: Buffer) => chunks.push(Buffer.from(chunk)));
+  res.on('end', () => callback(null, Buffer.concat(chunks)));
+}
+
+function pngCrc32(buf: Buffer): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < buf.length; i += 1) {
+    crc ^= buf[i];
+    for (let j = 0; j < 8; j += 1) {
+      crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type: string, data: Buffer): Buffer {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length, 0);
+  const typeBuf = Buffer.from(type, 'ascii');
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE(pngCrc32(Buffer.concat([typeBuf, data])), 0);
+  return Buffer.concat([len, typeBuf, data, crcBuf]);
+}
+
+function pngBuffer(seed: number): Buffer {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(1, 0);
+  ihdr.writeUInt32BE(1, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 2;
+  const idatPayload = Buffer.from([0x78, 0x01, 0x63, seed & 0xff, (seed * 7) & 0xff, (seed * 13) & 0xff, 0x00, 0x00, 0x00, 0x05, 0x00, 0x01]);
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk('IHDR', ihdr),
+    pngChunk('IDAT', idatPayload),
+    pngChunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+function jpegBuffer(seed: number): Buffer {
+  // Minimal structurally valid JPEG: SOI + SOF0(1x1) + SOS + entropy bytes + EOI
+  const soi = Buffer.from([0xff, 0xd8]);
+  const sof0 = Buffer.from([
+    0xff, 0xc0, 0x00, 0x0b, // marker + length 11
+    0x08, // precision
+    0x00, 0x01, // height = 1
+    0x00, 0x01, // width = 1
+    0x01, // 1 component
+    0x01, 0x11, 0x00,
+  ]);
+  const sos = Buffer.from([0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00]);
+  const entropy = Buffer.from([seed & 0x7f, ((seed * 3) & 0x7f) | 0x01]);
+  const eoi = Buffer.from([0xff, 0xd9]);
+  return Buffer.concat([soi, sof0, sos, entropy, eoi]);
+}
+
+function webpBuffer(seed: number): Buffer {
+  // Minimal structurally valid lossless VP8L WebP container (1x1)
+  const vp8lData = Buffer.from([0x2f, 0x00, 0x00, 0x00, 0x00, seed & 0xff]);
+  const chunkHeader = Buffer.alloc(8);
+  chunkHeader.write('VP8L', 0, 'ascii');
+  chunkHeader.writeUInt32LE(vp8lData.length, 4);
+  const body = Buffer.concat([Buffer.from('WEBP', 'ascii'), chunkHeader, vp8lData]);
+  const riffHeader = Buffer.alloc(8);
+  riffHeader.write('RIFF', 0, 'ascii');
+  riffHeader.writeUInt32LE(body.length, 4);
+  return Buffer.concat([riffHeader, body]);
+}
+
+function photoDataUrl(buffer: Buffer, mime = 'image/png'): string {
+  return `data:${mime};base64,${buffer.toString('base64')}`;
 }
 
 let ctx: TestContext;
@@ -536,25 +630,25 @@ describe('daily actions and check-ins', () => {
       if (day < 4) {
         expect(res.body.weeklyBonusAwarded).toBeNull();
       } else {
-        expect(res.body.weeklyBonusAwarded).toEqual({ weekKey: '2026-W10', amount: 100 });
+        expect(res.body.weeklyBonusAwarded).toEqual({ weekKey: '2026-W10', amount: 50 });
       }
       if (day < 4) ctx.advanceDays(1);
     }
 
     const afterBonus = await api.get('/api/bootstrap');
-    expect(afterBonus.body.buckets.find((bucket: Bucket) => bucket.id === 'general').balance).toBe(175);
+    expect(afterBonus.body.buckets.find((bucket: Bucket) => bucket.id === 'general').balance).toBe(125);
     expect(afterBonus.body.stats.weeklyBonus).toEqual({
       weekKey: '2026-W10',
       activeDays: 5,
       requiredDays: 5,
-      bonusAmount: 100,
+      bonusAmount: 50,
       claimed: true,
     });
     expect(afterBonus.body.stats.currentStreakDays).toBe(5);
-    expect(afterBonus.body.stats.totalEarned).toBe(175);
+    expect(afterBonus.body.stats.totalEarned).toBe(125);
     expect(afterBonus.body.recentLedger[0]).toMatchObject({
       type: 'weekly_bonus',
-      amountDelta: 100,
+      amountDelta: 50,
       shardsDelta: 0,
       bucketId: 'general',
       refId: '2026-W10',
@@ -564,7 +658,7 @@ describe('daily actions and check-ins', () => {
     expect(extra.status).toBe(200);
     expect(extra.body.weeklyBonusAwarded).toBeNull();
     const again = await api.get('/api/bootstrap');
-    expect(again.body.buckets.find((bucket: Bucket) => bucket.id === 'general').balance).toBe(175);
+    expect(again.body.buckets.find((bucket: Bucket) => bucket.id === 'general').balance).toBe(125);
     expect(
       (ctx.db.prepare('SELECT COUNT(*) AS count FROM weekly_bonuses').get() as { count: number }).count,
     ).toBe(1);
@@ -746,7 +840,7 @@ describe('weight logs and stabilization', () => {
       'milestone-weight-68',
     ]);
     const bootstrap = third.body.bootstrap as BootstrapResponse;
-    expect(bootstrap.buckets.find((bucket) => bucket.id === 'general')!.balance).toBe(550);
+    expect(bootstrap.buckets.find((bucket) => bucket.id === 'general')!.balance).toBe(450);
     expect(bootstrap.stats.shardsBalance).toBe(6);
     const goal = bootstrap.goals.find((item) => item.id === 'goal-weight-demo')!;
     expect(goal.stabilization).toEqual({
@@ -794,11 +888,11 @@ describe('goals and milestones', () => {
       completedAt: '2026-03-02T04:00:00.000Z',
     });
     const bootstrap = first.body.bootstrap as BootstrapResponse;
-    expect(bootstrap.buckets.find((bucket) => bucket.id === 'general')!.balance).toBe(50);
+    expect(bootstrap.buckets.find((bucket) => bucket.id === 'general')!.balance).toBe(80);
     expect(bootstrap.stats.shardsBalance).toBe(1);
     expect(bootstrap.recentLedger[0]).toMatchObject({
       type: 'milestone',
-      amountDelta: 50,
+      amountDelta: 80,
       shardsDelta: 1,
       refId: 'milestone-project-scope',
     });
@@ -808,7 +902,7 @@ describe('goals and milestones', () => {
     expect(second.body.error).toBe('MILESTONE_ALREADY_COMPLETED');
 
     const after = await api.get('/api/bootstrap');
-    expect(after.body.buckets.find((bucket: Bucket) => bucket.id === 'general').balance).toBe(50);
+    expect(after.body.buckets.find((bucket: Bucket) => bucket.id === 'general').balance).toBe(80);
     expect(after.body.stats.shardsBalance).toBe(1);
 
     const deleteCompleted = await api.delete('/api/milestones/milestone-project-scope');
@@ -905,9 +999,9 @@ describe('buckets and transfers', () => {
   });
 
   it('transfers only from the default bucket to an active bucket without overdraft', async () => {
-    await earnGeneral55(api);
+    await earnGeneral45(api);
     const before = await api.get('/api/bootstrap');
-    expect(before.body.buckets.find((bucket: Bucket) => bucket.id === 'general').balance).toBe(55);
+    expect(before.body.buckets.find((bucket: Bucket) => bucket.id === 'general').balance).toBe(45);
 
     const transfer = await api
       .post('/api/buckets/transfer')
@@ -915,10 +1009,10 @@ describe('buckets and transfers', () => {
     expect(transfer.status).toBe(200);
     expect(transfer.body.ok).toBe(true);
     const bootstrap = transfer.body.bootstrap as BootstrapResponse;
-    expect(bootstrap.buckets.find((bucket) => bucket.id === 'general')!.balance).toBe(15);
+    expect(bootstrap.buckets.find((bucket) => bucket.id === 'general')!.balance).toBe(5);
     expect(bootstrap.buckets.find((bucket) => bucket.id === 'tech')!.balance).toBe(40);
-    expect(bootstrap.stats.totalBalance).toBe(55);
-    expect(bootstrap.stats.totalEarned).toBe(55);
+    expect(bootstrap.stats.totalBalance).toBe(45);
+    expect(bootstrap.stats.totalEarned).toBe(45);
     const transfers = bootstrap.recentLedger.filter((entry) => entry.type === 'transfer');
     expect(transfers).toHaveLength(2);
     expect(transfers.map((entry) => entry.amountDelta).sort((a, b) => a - b)).toEqual([-40, 40]);
@@ -1059,10 +1153,10 @@ describe('wishlist', () => {
   });
 
   it('enforces the cooling lock, prevents shortening via PATCH, and redeems atomically', async () => {
-    await earnGeneral55(api);
+    await earnGeneral45(api);
     const created = await api
       .post('/api/wishes')
-      .send({ title: '新耳机', price: 50, bucketId: 'general', coolingHours: 72 });
+      .send({ title: '新耳机', price: 40, bucketId: 'general', coolingHours: 72 });
     const wish = created.body.wish as WishItem;
     expect(wish.coolingUntil).toBe('2026-03-05T04:00:00.000Z');
 
@@ -1099,13 +1193,13 @@ describe('wishlist', () => {
     const bootstrap = redeemed.body.bootstrap as BootstrapResponse;
     expect(bootstrap.buckets.find((bucket) => bucket.id === 'general')!.balance).toBe(5);
     expect(bootstrap.stats).toMatchObject({
-      totalRedeemedAmount: 50,
+      totalRedeemedAmount: 40,
       totalRedeemedCount: 1,
       totalBalance: 5,
     });
     expect(bootstrap.recentLedger[0]).toMatchObject({
       type: 'redeem',
-      amountDelta: -50,
+      amountDelta: -40,
       shardsDelta: 0,
       bucketId: 'general',
       refId: wish.id,
@@ -1148,11 +1242,11 @@ describe('wishlist', () => {
   });
 
   it('requires sufficient balance and shards for redemption and deducts both atomically', async () => {
-    await earnGeneral55(api);
+    await earnGeneral45(api);
     expect((await api.post('/api/milestones/milestone-project-scope/complete').send({})).status).toBe(200);
 
     const before = await api.get('/api/bootstrap');
-    expect(before.body.buckets.find((bucket: Bucket) => bucket.id === 'general').balance).toBe(105);
+    expect(before.body.buckets.find((bucket: Bucket) => bucket.id === 'general').balance).toBe(125);
     expect(before.body.stats.shardsBalance).toBe(1);
 
     const needShards = await api.post('/api/wishes').send({
@@ -1177,7 +1271,7 @@ describe('wishlist', () => {
     expect(balanceFail.body.error).toBe('INSUFFICIENT_BALANCE');
 
     const unchanged = await api.get('/api/bootstrap');
-    expect(unchanged.body.buckets.find((bucket: Bucket) => bucket.id === 'general').balance).toBe(105);
+    expect(unchanged.body.buckets.find((bucket: Bucket) => bucket.id === 'general').balance).toBe(125);
     expect(unchanged.body.stats.shardsBalance).toBe(1);
 
     const okWish = await api.post('/api/wishes').send({
@@ -1191,7 +1285,7 @@ describe('wishlist', () => {
     expect(redeem.status).toBe(200);
     expect(redeem.body.wish.status).toBe('redeemed');
     const after = redeem.body.bootstrap as BootstrapResponse;
-    expect(after.buckets.find((bucket) => bucket.id === 'general')!.balance).toBe(15);
+    expect(after.buckets.find((bucket) => bucket.id === 'general')!.balance).toBe(35);
     expect(after.stats.shardsBalance).toBe(0);
     expect(after.stats.totalRedeemedAmount).toBe(90);
     expect(after.stats.totalRedeemedCount).toBe(1);
@@ -1316,17 +1410,17 @@ describe('adversarial review regressions', () => {
           .send({});
         expect(res.status).toBe(200);
         if (day === 4) {
-          expect(res.body.weeklyBonusAwarded).toEqual({ weekKey: '2026-W10', amount: 100 });
+          expect(res.body.weeklyBonusAwarded).toEqual({ weekKey: '2026-W10', amount: 50 });
           fifthCheckinId = res.body.checkin.id;
         }
       }
 
-      // Balance is 5 * 15 + 100 = 175
+      // Balance is 5 * 15 + 50 = 125
       const beforeUndo = await request(ctx.app).get('/api/bootstrap');
-      expect(beforeUndo.body.buckets.find((b: Bucket) => b.id === 'general').balance).toBe(175);
+      expect(beforeUndo.body.buckets.find((b: Bucket) => b.id === 'general').balance).toBe(125);
       expect(beforeUndo.body.stats.weeklyBonus.claimed).toBe(true);
 
-      // Undoing the 5th day drops active days to 4 and reverses both +15 and +100
+      // Undoing the 5th day drops active days to 4 and reverses both +15 and +50
       const undoRes = await request(ctx.app)
         .delete(`/api/checkins/${fifthCheckinId}`)
         .set(CSRF_HEADER);
@@ -1334,20 +1428,20 @@ describe('adversarial review regressions', () => {
       expect(undoRes.body.bootstrap.buckets.find((b: Bucket) => b.id === 'general').balance).toBe(60);
       expect(undoRes.body.bootstrap.stats.weeklyBonus.claimed).toBe(false);
 
-      // Re-checking in on day 5 grants the bonus cleanly again (still 175 total, not 275!)
+      // Re-checking in on day 5 grants the bonus cleanly again (still 125 total, not 225!)
       const reCheckin = await request(ctx.app)
         .post('/api/actions/action-morning-move/checkin')
         .set(CSRF_HEADER)
         .send({});
       expect(reCheckin.status).toBe(200);
-      expect(reCheckin.body.weeklyBonusAwarded).toEqual({ weekKey: '2026-W10', amount: 100 });
-      expect(reCheckin.body.bootstrap.buckets.find((b: Bucket) => b.id === 'general').balance).toBe(175);
+      expect(reCheckin.body.weeklyBonusAwarded).toEqual({ weekKey: '2026-W10', amount: 50 });
+      expect(reCheckin.body.bootstrap.buckets.find((b: Bucket) => b.id === 'general').balance).toBe(125);
 
-      // Transfer 150 out of general so remaining general balance is 25 (< 15 + 100)
+      // Transfer 100 out of general so remaining general balance is 25 (< 15 + 50)
       const transfer = await request(ctx.app)
         .post('/api/buckets/transfer')
         .set(CSRF_HEADER)
-        .send({ fromBucketId: 'general', toBucketId: 'tech', amount: 150 });
+        .send({ fromBucketId: 'general', toBucketId: 'tech', amount: 100 });
       expect(transfer.status).toBe(200);
 
       // Now undoing the 5th check-in must be rejected with 409 because weekly bonus cannot be clawed back
@@ -1479,6 +1573,1321 @@ describe('adversarial review regressions', () => {
       expect(patch.body.error).toBe('MILESTONE_COMPLETED');
     } finally {
       ctx.db.close();
+    }
+  });
+});
+
+describe('v2 schema migration and photo storage', () => {
+  it('migrates an existing v1 database in place without losing data and is idempotent', () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'life-quest-v1-'));
+    const dbPath = path.join(tempDir, 'life-quest.db');
+    try {
+      const legacy = new Database(dbPath);
+      legacy.exec(`
+        CREATE TABLE buckets (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          icon TEXT NOT NULL DEFAULT 'wallet',
+          color TEXT NOT NULL DEFAULT 'amber',
+          balance INTEGER NOT NULL DEFAULT 0 CHECK (balance >= 0),
+          is_default INTEGER NOT NULL DEFAULT 0,
+          sort_order INTEGER NOT NULL DEFAULT 0,
+          archived INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL
+        );
+        CREATE TABLE goals (
+          id TEXT PRIMARY KEY,
+          title TEXT NOT NULL,
+          description TEXT NOT NULL DEFAULT '',
+          category TEXT NOT NULL CHECK (category IN ('weight', 'project', 'habit')),
+          status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'completed', 'archived')),
+          color TEXT NOT NULL DEFAULT 'indigo',
+          start_weight REAL,
+          target_weight REAL,
+          current_weight REAL,
+          stabilize_days_required INTEGER NOT NULL DEFAULT 3 CHECK (stabilize_days_required >= 1),
+          sort_order INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL
+        );
+        CREATE TABLE milestones (
+          id TEXT PRIMARY KEY,
+          goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
+          title TEXT NOT NULL,
+          target_value REAL,
+          reward_shards INTEGER NOT NULL DEFAULT 0 CHECK (reward_shards >= 0),
+          reward_amount INTEGER NOT NULL DEFAULT 0 CHECK (reward_amount >= 0),
+          reward_bucket_id TEXT NOT NULL REFERENCES buckets(id),
+          is_major INTEGER NOT NULL DEFAULT 0,
+          completed INTEGER NOT NULL DEFAULT 0,
+          completed_at TEXT,
+          sort_order INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE weight_logs (
+          id TEXT PRIMARY KEY,
+          goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
+          log_date TEXT NOT NULL,
+          weight_kg REAL NOT NULL CHECK (weight_kg >= 0),
+          note TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL,
+          UNIQUE (goal_id, log_date)
+        );
+        CREATE TABLE ledger (
+          id TEXT PRIMARY KEY,
+          type TEXT NOT NULL CHECK (type IN ('checkin', 'checkin_undo', 'milestone', 'weekly_bonus', 'transfer', 'redeem')),
+          amount_delta INTEGER NOT NULL DEFAULT 0,
+          shards_delta INTEGER NOT NULL DEFAULT 0,
+          bucket_id TEXT REFERENCES buckets(id) ON DELETE SET NULL,
+          ref_id TEXT,
+          summary TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+      `);
+      legacy
+        .prepare(
+          "INSERT INTO buckets (id, name, icon, color, balance, is_default, sort_order, archived, created_at) VALUES ('general', '旧额度池', 'wallet', 'amber', 12, 1, 0, 0, '2026-03-01T00:00:00.000Z')",
+        )
+        .run();
+      legacy
+        .prepare(
+          "INSERT INTO goals (id, title, description, category, status, color, start_weight, target_weight, current_weight, stabilize_days_required, sort_order, created_at) VALUES ('goal-legacy', '旧目标', '', 'weight', 'active', 'emerald', 75, 70, 72, 3, 0, '2026-03-01T00:00:00.000Z')",
+        )
+        .run();
+      legacy
+        .prepare(
+          "INSERT INTO milestones (id, goal_id, title, target_value, reward_shards, reward_amount, reward_bucket_id, is_major, completed, completed_at, sort_order) VALUES ('ms-legacy', 'goal-legacy', '旧里程碑', 72, 1, 80, 'general', 0, 0, NULL, 0)",
+        )
+        .run();
+      legacy
+        .prepare(
+          "INSERT INTO weight_logs (id, goal_id, log_date, weight_kg, note, created_at) VALUES ('wl-legacy', 'goal-legacy', '2026-03-01', 72.1, '旧称重', '2026-03-01T00:00:00.000Z')",
+        )
+        .run();
+      legacy
+        .prepare(
+          "INSERT INTO ledger (id, type, amount_delta, shards_delta, bucket_id, ref_id, summary, created_at) VALUES ('led-legacy', 'checkin', 12, 0, 'general', 'ref-legacy', '旧打卡', '2026-03-01T00:00:00.000Z')",
+        )
+        .run();
+      legacy.close();
+
+      const db = openDatabase(dbPath, { seed: false });
+      let milestoneColumnCount = 0;
+      try {
+        const milestoneColumns = (db.prepare('PRAGMA table_info(milestones)').all() as Array<{ name: string }>).map(
+          (row) => row.name,
+        );
+        milestoneColumnCount = milestoneColumns.length;
+        expect(milestoneColumns).toEqual(
+          expect.arrayContaining([
+            'review_status',
+            'submitted_at',
+            'submission_note',
+            'evidence_url',
+            'review_note',
+          ]),
+        );
+        const weightColumns = (db.prepare('PRAGMA table_info(weight_logs)').all() as Array<{ name: string }>).map(
+          (row) => row.name,
+        );
+        expect(weightColumns).toEqual(
+          expect.arrayContaining([
+            'photo_path',
+            'photo_sha256',
+            'photo_mime',
+            'verification_status',
+            'review_note',
+            'verified_at',
+          ]),
+        );
+        for (const table of [
+          'focus_tasks',
+          'radar_projects',
+          'escrow_rewards',
+          'verification_audits',
+          'untracked_spends',
+        ]) {
+          const row = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(table);
+          expect(row).toBeTruthy();
+        }
+
+        const bootstrap = getBootstrap(db, false, new Date(BASE_CLOCK));
+        expect(bootstrap.verifierEnabled).toBe(false);
+        expect(bootstrap.buckets[0]).toMatchObject({ id: 'general', balance: 12 });
+        const goal = bootstrap.goals.find((item) => item.id === 'goal-legacy')!;
+        expect(goal.milestones[0]).toMatchObject({
+          id: 'ms-legacy',
+          reviewStatus: 'idle',
+          submittedAt: null,
+          submissionNote: '',
+          evidenceUrl: '',
+          reviewNote: '',
+        });
+        expect(bootstrap.weightLogs[0]).toMatchObject({
+          id: 'wl-legacy',
+          hasPhoto: false,
+          photoUrl: null,
+          verificationStatus: 'verified',
+          reviewNote: '',
+          verifiedAt: null,
+        });
+        expect(bootstrap.recentLedger.some((entry) => entry.id === 'led-legacy')).toBe(true);
+        expect(bootstrap.stats.monthlyBudget).toMatchObject({
+          baseBudgetCap: 1000,
+          overflowShardStep: 150,
+        });
+
+        // Rebuilt ledger accepts all new v2 types while keeping legacy rows.
+        db.prepare(
+          "INSERT INTO ledger (id, type, amount_delta, shards_delta, bucket_id, ref_id, summary, created_at) VALUES ('led-v2', 'overflow_shard', 0, 1, 'general', 'ms-legacy', '迁移测试', '2026-03-02T00:00:00.000Z')",
+        ).run();
+        const overflowEntry = db.prepare("SELECT * FROM ledger WHERE id = 'led-v2'").get() as
+          | { type: string; shards_delta: number }
+          | undefined;
+        expect(overflowEntry).toMatchObject({ type: 'overflow_shard', shards_delta: 1 });
+        expect((db.prepare("SELECT COUNT(*) AS count FROM ledger WHERE id = 'led-legacy'").get() as { count: number }).count).toBe(1);
+      } finally {
+        db.close();
+      }
+
+      const reopened = openDatabase(dbPath, { seed: false });
+      try {
+        const columnsAfter = (reopened.prepare('PRAGMA table_info(milestones)').all() as Array<{ name: string }>).length;
+        expect(columnsAfter).toBe(milestoneColumnCount);
+        expect((reopened.prepare("SELECT COUNT(*) AS count FROM ledger WHERE type IN ('overflow_shard')").get() as { count: number }).count).toBe(1);
+        expect(
+          (reopened.prepare('SELECT COUNT(*) AS count FROM milestones WHERE id = ?').get('ms-legacy') as { count: number })
+            .count,
+        ).toBe(1);
+      } finally {
+        reopened.close();
+      }
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('persists uploaded photos under <DATA_DIR>/uploads and serves them from disk', async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'life-quest-uploads-'));
+    const dbPath = path.join(tempDir, 'life-quest.db');
+    let diskDb: Db | null = null;
+    try {
+      diskDb = openDatabase(dbPath, { seed: true, now: new Date(BASE_CLOCK) });
+      const app = createApp({
+        db: diskDb,
+        authRequired: false,
+        verifierApiKey: '',
+        cookieSecure: false,
+        trustProxy: false,
+        now: () => new Date(BASE_CLOCK),
+        serveStatic: false,
+      });
+      const bytes = pngBuffer(77);
+      const logged = await request(app)
+        .post('/api/goals/goal-weight-demo/weight')
+        .set(CSRF_HEADER)
+        .send({ weightKg: 71.5, photoBase64: photoDataUrl(bytes) });
+      expect(logged.status).toBe(200);
+      expect(logged.body.weightLog).toMatchObject({ verificationStatus: 'verified', hasPhoto: true });
+
+      const uploadsDir = path.join(tempDir, 'uploads');
+      const files = fs.readdirSync(uploadsDir);
+      expect(files).toHaveLength(1);
+      expect(files[0]).toMatch(/^[0-9a-f]{64}\.png$/);
+      expect(fs.readFileSync(path.join(uploadsDir, files[0])).equals(bytes)).toBe(true);
+
+      const served = await request(app)
+        .get(`/api/weight-logs/${logged.body.weightLog.id}/photo`)
+        .buffer(true)
+        .parse(binaryParser);
+      expect(served.status).toBe(200);
+      expect(served.headers['content-type']).toContain('image/png');
+      expect(Buffer.compare(served.body, bytes)).toBe(0);
+    } finally {
+      if (diskDb?.open) diskDb.close();
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('v2 monthly base budget cap and revenue', () => {
+  it('caps base cash at 1000 CNY, converts overflow into shards without value loss, and lets revenue bypass the cap', async () => {
+    const vctx = createTestContext({ verifierApiKey: VERIFIER_KEY });
+    try {
+      const vapi = verifierApi(vctx);
+      const playerCookie = await login(vctx);
+      const player = authed(vctx, playerCookie);
+
+      const created = await player.post('/api/goals').send({
+        title: '大额交付目标',
+        category: 'project',
+        milestones: [
+          { title: '交付一', rewardAmount: 600 },
+          { title: '交付二', rewardAmount: 600 },
+          { title: '交付三', rewardAmount: 600 },
+        ],
+      });
+      expect(created.status).toBe(200);
+      const milestones = created.body.goal.milestones as Milestone[];
+      expect(milestones).toHaveLength(3);
+
+      const approve = async (milestoneId: string) => {
+        const submitted = await player.post(`/api/milestones/${milestoneId}/submit`).send({ note: '已交付' });
+        expect(submitted.status).toBe(200);
+        const approved = await vapi.post(`/api/verifier/milestones/${milestoneId}/approve`).send({
+          evidenceType: 'delivery',
+          evidenceSummary: '已验收',
+          splitRelease: false,
+          verifiedBy: 'verifier-1',
+        });
+        expect(approved.status).toBe(200);
+        return approved.body.bootstrap as BootstrapResponse;
+      };
+
+      let bs = await approve(milestones[0].id);
+      expect(bs.buckets.find((bucket) => bucket.id === 'general')!.balance).toBe(600);
+      expect(bs.stats.monthlyBudget).toEqual({
+        monthKey: '2026-03',
+        baseBudgetCap: 1000,
+        baseEarned: 600,
+        revenueEarned: 0,
+        overflowCredit: 0,
+        overflowShardStep: 150,
+      });
+      expect(bs.stats.shardsBalance).toBe(0);
+
+      bs = await approve(milestones[1].id);
+      expect(bs.buckets.find((bucket) => bucket.id === 'general')!.balance).toBe(1000);
+      expect(bs.stats.monthlyBudget).toMatchObject({
+        baseEarned: 1000,
+        revenueEarned: 0,
+        overflowCredit: 50,
+      });
+      expect(bs.stats.shardsBalance).toBe(1);
+      expect(bs.recentLedger.some((entry) => entry.type === 'overflow_shard' && entry.shardsDelta === 1)).toBe(true);
+
+      bs = await approve(milestones[2].id);
+      expect(bs.buckets.find((bucket) => bucket.id === 'general')!.balance).toBe(1000);
+      expect(bs.stats.monthlyBudget).toMatchObject({
+        baseEarned: 1000,
+        revenueEarned: 0,
+        overflowCredit: 50,
+      });
+      expect(bs.stats.shardsBalance).toBe(5);
+      expect(bs.stats.totalEarned).toBe(1000);
+      // 1800 CNY base earnings = 1000 cash + 5 shards (750) + 50 overflow credit.
+
+      const revenue = await vapi.post('/api/verifier/revenue').send({
+        source: 'freelance-delivery',
+        netRevenue: 10000,
+        commissionRate: 0.12,
+        bucketId: 'tech',
+        summary: '接单抽成',
+        verifiedBy: 'verifier-1',
+      });
+      expect(revenue.status).toBe(200);
+      expect(revenue.body.awardedAmount).toBe(1200);
+      const revenueBs = revenue.body.bootstrap as BootstrapResponse;
+      expect(revenueBs.buckets.find((bucket) => bucket.id === 'tech')!.balance).toBe(1200);
+      expect(revenueBs.stats.monthlyBudget).toMatchObject({
+        baseBudgetCap: 1000,
+        baseEarned: 1000,
+        revenueEarned: 1200,
+        overflowCredit: 50,
+      });
+      expect(revenueBs.recentLedger[0]).toMatchObject({
+        type: 'revenue',
+        amountDelta: 1200,
+        shardsDelta: 0,
+        bucketId: 'tech',
+      });
+      expect(revenueBs.stats.totalEarned).toBe(2200);
+      expect(revenueBs.stats.shardsBalance).toBe(5);
+
+      // Cap is configurable via settings.
+      vctx.db
+        .prepare(
+          "INSERT INTO settings (key, value) VALUES ('monthly_base_budget_cap', '2500') ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .run();
+      const recapped = await player.get('/api/bootstrap');
+      expect(recapped.body.stats.monthlyBudget.baseBudgetCap).toBe(2500);
+      expect(recapped.body.stats.monthlyBudget.baseEarned).toBe(1000);
+    } finally {
+      vctx.db.close();
+    }
+  });
+});
+
+describe('v2 verifier isolation and escrow', () => {
+  it('enforces bearer auth, blocks player inflation/direct completion, and handles 70/30 escrow + audits', async () => {
+    const vctx = createTestContext({ verifierApiKey: VERIFIER_KEY });
+    try {
+      const vapi = verifierApi(vctx);
+      const playerCookie = await login(vctx);
+      const player = authed(vctx, playerCookie);
+
+      const bootstrap = await player.get('/api/bootstrap');
+      expect(bootstrap.body.verifierEnabled).toBe(true);
+
+      expect((await request(vctx.app).get('/api/verifier/pending')).status).toBe(401);
+      expect(
+        (
+          await request(vctx.app)
+            .get('/api/verifier/pending')
+            .set('Authorization', 'Bearer definitely-wrong')
+        ).status,
+      ).toBe(401);
+      expect((await request(vctx.app).post('/api/verifier/escrow/release').send({})).status).toBe(401);
+
+      const pendingEmpty = await vapi.get('/api/verifier/pending');
+      expect(pendingEmpty.status).toBe(200);
+      expect(pendingEmpty.body).toEqual({
+        pendingMilestones: [],
+        pendingWeightLogs: [],
+        pendingFocusTasks: [],
+        unreleasedEscrow: [],
+      });
+
+      const directComplete = await player.post('/api/milestones/milestone-project-scope/complete').send({});
+      expect(directComplete.status).toBe(403);
+      expect(directComplete.body.error).toBe('VERIFIER_REQUIRED');
+
+      const raiseAmount = await player
+        .patch('/api/milestones/milestone-project-scope')
+        .send({ rewardAmount: 200 });
+      expect(raiseAmount.status).toBe(403);
+      expect(raiseAmount.body.error).toBe('VERIFIER_REQUIRED');
+      const raiseShards = await player
+        .patch('/api/milestones/milestone-project-scope')
+        .send({ rewardShards: 5 });
+      expect(raiseShards.status).toBe(403);
+      const lowerMilestone = await player
+        .patch('/api/milestones/milestone-project-scope')
+        .send({ rewardAmount: 70 });
+      expect(lowerMilestone.status).toBe(200);
+      expect(lowerMilestone.body.milestone.rewardAmount).toBe(70);
+
+      const overCapAction = await player
+        .post('/api/actions')
+        .send({ title: '超额行动', rewardAmount: 31, bucketId: 'general' });
+      expect(overCapAction.status).toBe(403);
+      expect(overCapAction.body.error).toBe('VERIFIER_REQUIRED');
+      const cappedAction = await player
+        .post('/api/actions')
+        .send({ title: '上限行动', rewardAmount: 30, bucketId: 'general' });
+      expect(cappedAction.status).toBe(200);
+      const raiseAction = await player
+        .patch('/api/actions/action-morning-move')
+        .send({ rewardAmount: 20 });
+      expect(raiseAction.status).toBe(403);
+      expect(raiseAction.body.error).toBe('VERIFIER_REQUIRED');
+      const lowerAction = await player
+        .patch('/api/actions/action-morning-move')
+        .send({ rewardAmount: 10 });
+      expect(lowerAction.status).toBe(200);
+
+      const submitted = await player
+        .post('/api/milestones/milestone-project-build/submit')
+        .send({ note: '核心功能完成', evidenceUrl: 'https://example.com/pr/1' });
+      expect(submitted.status).toBe(200);
+      expect(submitted.body.milestone).toMatchObject({
+        reviewStatus: 'pending_review',
+        submissionNote: '核心功能完成',
+        evidenceUrl: 'https://example.com/pr/1',
+        submittedAt: vctx.getNow().toISOString(),
+      });
+
+      const pending = await vapi.get('/api/verifier/pending');
+      expect(pending.body.pendingMilestones.map((item: Milestone) => item.id)).toEqual([
+        'milestone-project-build',
+      ]);
+
+      const approveBody = {
+        evidenceType: 'ci-log',
+        evidenceSummary: 'All tests green',
+        evidenceHash: 'abc123',
+        verifiedBy: 'verifier-1',
+      };
+      const approved = await vapi
+        .post('/api/verifier/milestones/milestone-project-build/approve')
+        .send(approveBody);
+      expect(approved.status).toBe(200);
+      expect(approved.body.milestone).toMatchObject({
+        id: 'milestone-project-build',
+        completed: true,
+        reviewStatus: 'approved',
+      });
+      expect(approved.body.escrow).toMatchObject({
+        sourceType: 'milestone',
+        refId: 'milestone-project-build',
+        amount: 30,
+        releaseAt: '2026-03-04T04:00:00.000Z',
+        releasedAt: null,
+      });
+      let bs = approved.body.bootstrap as BootstrapResponse;
+      expect(bs.buckets.find((bucket) => bucket.id === 'general')!.balance).toBe(70);
+      expect(bs.stats.escrowBalance).toBe(30);
+      expect(bs.unreleasedEscrow).toHaveLength(1);
+      expect(bs.stats.shardsBalance).toBe(2);
+      expect(bs.recentLedger[0]).toMatchObject({
+        type: 'milestone',
+        amountDelta: 70,
+        shardsDelta: 2,
+        refId: 'milestone-project-build',
+      });
+
+      const audit = vctx.db
+        .prepare(
+          "SELECT * FROM verification_audits WHERE target_type = 'milestone' AND target_id = ? AND action = 'approve'",
+        )
+        .get('milestone-project-build') as Record<string, unknown>;
+      expect(audit).toMatchObject({
+        target_type: 'milestone',
+        target_id: 'milestone-project-build',
+        action: 'approve',
+        evidence_type: 'ci-log',
+        evidence_summary: 'All tests green',
+        evidence_hash: 'abc123',
+        verified_by: 'verifier-1',
+      });
+
+      // Escrow remains held at 47h.
+      vctx.advanceHours(47);
+      const mid = await player.get('/api/bootstrap');
+      expect(mid.body.stats.escrowBalance).toBe(30);
+      expect(mid.body.buckets.find((bucket: Bucket) => bucket.id === 'general').balance).toBe(70);
+      expect(mid.body.unreleasedEscrow).toHaveLength(1);
+
+      // Auto-released by getBootstrap once 48h mature.
+      vctx.advanceHours(2);
+      const after = await player.get('/api/bootstrap');
+      expect(after.body.stats.escrowBalance).toBe(0);
+      expect(after.body.buckets.find((bucket: Bucket) => bucket.id === 'general').balance).toBe(100);
+      expect(after.body.unreleasedEscrow).toEqual([]);
+      expect(after.body.recentLedger[0]).toMatchObject({
+        type: 'escrow_release',
+        amountDelta: 30,
+        refId: approved.body.escrow.id,
+      });
+      expect(after.body.stats.totalEarned).toBe(100);
+
+      // Explicit escrow release endpoint.
+      await player.post('/api/milestones/milestone-project-scope/submit').send({});
+      const splitApprove = await vapi
+        .post('/api/verifier/milestones/milestone-project-scope/approve')
+        .send({ ...approveBody, splitRelease: true });
+      expect(splitApprove.status).toBe(200);
+      expect(splitApprove.body.escrow.amount).toBe(21);
+      expect(
+        splitApprove.body.bootstrap.buckets.find((bucket: Bucket) => bucket.id === 'general').balance,
+      ).toBe(149);
+      vctx.advanceHours(49);
+      const released = await vapi.post('/api/verifier/escrow/release').send({});
+      expect(released.status).toBe(200);
+      expect(released.body.releasedCount).toBe(1);
+      expect(released.body.releasedAmount).toBe(21);
+      expect(
+        released.body.bootstrap.buckets.find((bucket: Bucket) => bucket.id === 'general').balance,
+      ).toBe(170);
+
+      // Reject -> audit + resubmission clears the rejection note.
+      await player.post('/api/milestones/milestone-project-launch/submit').send({ note: '准备上线' });
+      const rejected = await vapi
+        .post('/api/verifier/milestones/milestone-project-launch/reject')
+        .send({ reason: '缺少复盘材料', verifiedBy: 'verifier-1' });
+      expect(rejected.status).toBe(200);
+      expect(rejected.body.milestone).toMatchObject({
+        completed: false,
+        reviewStatus: 'rejected',
+        reviewNote: '缺少复盘材料',
+      });
+      const rejectAuditCount = vctx.db
+        .prepare(
+          "SELECT COUNT(*) AS count FROM verification_audits WHERE target_id = ? AND action = 'reject'",
+        )
+        .get('milestone-project-launch') as { count: number };
+      expect(rejectAuditCount.count).toBe(1);
+      const resubmitted = await player
+        .post('/api/milestones/milestone-project-launch/submit')
+        .send({ note: '已补复盘' });
+      expect(resubmitted.body.milestone).toMatchObject({ reviewStatus: 'pending_review', reviewNote: '' });
+    } finally {
+      vctx.db.close();
+    }
+  });
+
+  it('returns 503 on verifier routes and reports verifierEnabled=false when no key is configured', async () => {
+    const openCtx = createTestContext({ verifierApiKey: '' });
+    try {
+      const pending = await request(openCtx.app).get('/api/verifier/pending');
+      expect(pending.status).toBe(503);
+      expect(pending.body.error).toBe('VERIFIER_DISABLED');
+      const release = await request(openCtx.app).post('/api/verifier/escrow/release').send({});
+      expect(release.status).toBe(503);
+      const openCookie = await login(openCtx);
+      const bootstrap = await authed(openCtx, openCookie).get('/api/bootstrap');
+      expect(bootstrap.body.verifierEnabled).toBe(false);
+    } finally {
+      openCtx.db.close();
+    }
+  });
+});
+
+describe('v2 weight photo verification', () => {
+  it('requires valid unique photos in verifier mode and unlocks only after verifier approval of 3 consecutive verified days', async () => {
+    const vctx = createTestContext({ verifierApiKey: VERIFIER_KEY });
+    try {
+      const vapi = verifierApi(vctx);
+      const playerCookie = await login(vctx);
+      const player = authed(vctx, playerCookie);
+
+      const missing = await player
+        .post('/api/goals/goal-weight-demo/weight')
+        .send({ weightKg: 71.5 });
+      expect(missing.status).toBe(400);
+      expect(missing.body.error).toBe('PHOTO_REQUIRED');
+
+      const fake = await player
+        .post('/api/goals/goal-weight-demo/weight')
+        .send({ weightKg: 71.5, photoBase64: Buffer.from('not-an-image').toString('base64') });
+      expect(fake.status).toBe(400);
+      expect(fake.body.error).toBe('INVALID_PHOTO');
+
+      const fakeGif = await player.post('/api/goals/goal-weight-demo/weight').send({
+        weightKg: 71.5,
+        photoBase64: photoDataUrl(Buffer.from('GIF89a-not-supported'), 'image/gif'),
+      });
+      expect(fakeGif.status).toBe(400);
+      expect(fakeGif.body.error).toBe('INVALID_PHOTO');
+
+      const huge = Buffer.alloc(5 * 1024 * 1024 + 1);
+      huge[0] = 0xff;
+      huge[1] = 0xd8;
+      huge[2] = 0xff;
+      const tooBig = await player
+        .post('/api/goals/goal-weight-demo/weight')
+        .send({ weightKg: 71.5, photoBase64: huge.toString('base64') });
+      expect(tooBig.status).toBe(400);
+      expect(tooBig.body.error).toBe('PHOTO_TOO_LARGE');
+
+      const png1 = pngBuffer(1);
+      const log1 = await player
+        .post('/api/goals/goal-weight-demo/weight')
+        .send({ weightKg: 71.5, note: 'day1', photoBase64: photoDataUrl(png1) });
+      expect(log1.status).toBe(200);
+      expect(log1.body.weightLog).toMatchObject({
+        verificationStatus: 'pending',
+        hasPhoto: true,
+        verifiedAt: null,
+        reviewNote: '',
+      });
+      expect(log1.body.weightLog.photoUrl).toBe(`/api/weight-logs/${log1.body.weightLog.id}/photo`);
+      expect(log1.body.unlockedMilestones).toEqual([]);
+      let bs = log1.body.bootstrap as BootstrapResponse;
+      const goalAfterPending = bs.goals.find((item) => item.id === 'goal-weight-demo')!;
+      expect(goalAfterPending.currentWeight).toBe(75);
+      expect(goalAfterPending.stabilization!.consecutiveQualifyingDays).toBe(0);
+
+      expect(
+        (await request(vctx.app).get(`/api/weight-logs/${log1.body.weightLog.id}/photo`)).status,
+      ).toBe(401);
+      const playerPhoto = await request(vctx.app)
+        .get(`/api/weight-logs/${log1.body.weightLog.id}/photo`)
+        .set('Cookie', playerCookie)
+        .buffer(true)
+        .parse(binaryParser);
+      expect(playerPhoto.status).toBe(200);
+      expect(playerPhoto.headers['content-type']).toContain('image/png');
+      expect(Buffer.compare(playerPhoto.body, png1)).toBe(0);
+
+      expect(
+        (
+          await request(vctx.app).get(
+            `/api/verifier/weight-logs/${log1.body.weightLog.id}/photo`,
+          )
+        ).status,
+      ).toBe(401);
+      const verifierPhoto = await vapi
+        .get(`/api/verifier/weight-logs/${log1.body.weightLog.id}/photo`)
+        .buffer(true)
+        .parse(binaryParser);
+      expect(verifierPhoto.status).toBe(200);
+      expect(Buffer.compare(verifierPhoto.body, png1)).toBe(0);
+
+      vctx.advanceDays(1);
+      const duplicate = await player
+        .post('/api/goals/goal-weight-demo/weight')
+        .send({ weightKg: 71.4, photoBase64: photoDataUrl(png1) });
+      expect(duplicate.status).toBe(409);
+      expect(duplicate.body.error).toBe('DUPLICATE_PHOTO');
+
+      const jpeg2 = jpegBuffer(2);
+      const log2 = await player
+        .post('/api/goals/goal-weight-demo/weight')
+        .send({ weightKg: 71.4, photoBase64: photoDataUrl(jpeg2, 'image/jpeg') });
+      expect(log2.status).toBe(200);
+      expect(log2.body.weightLog.verificationStatus).toBe('pending');
+
+      vctx.advanceDays(1);
+      const webp3 = webpBuffer(3);
+      const log3 = await player
+        .post('/api/goals/goal-weight-demo/weight')
+        .send({ weightKg: 71.3, photoBase64: photoDataUrl(webp3, 'image/webp') });
+      expect(log3.status).toBe(200);
+      expect(log3.body.unlockedMilestones).toEqual([]);
+      bs = log3.body.bootstrap as BootstrapResponse;
+      expect(
+        bs.goals.find((item) => item.id === 'goal-weight-demo')!.stabilization!.consecutiveQualifyingDays,
+      ).toBe(0);
+      expect(bs.goals.find((item) => item.id === 'goal-weight-demo')!.milestones.find(
+        (milestone) => milestone.id === 'milestone-weight-72',
+      )!.completed).toBe(false);
+      expect(bs.buckets.find((bucket) => bucket.id === 'general')!.balance).toBe(0);
+
+      const pending = await vapi.get('/api/verifier/pending');
+      expect(pending.body.pendingWeightLogs).toHaveLength(3);
+
+      const approve1 = await vapi
+        .post(`/api/verifier/weight-logs/${log1.body.weightLog.id}/approve`)
+        .send({ verifiedWeightKg: 71.8, note: '清晰', verifiedBy: 'verifier-1' });
+      expect(approve1.status).toBe(200);
+      expect(approve1.body.weightLog).toMatchObject({
+        weightKg: 71.8,
+        verificationStatus: 'verified',
+        verifiedAt: vctx.getNow().toISOString(),
+      });
+      expect(approve1.body.unlockedMilestones).toEqual([]);
+      expect(
+        approve1.body.bootstrap.goals.find((goal: Goal) => goal.id === 'goal-weight-demo').currentWeight,
+      ).toBe(71.8);
+      expect(
+        approve1.body.bootstrap.goals.find((goal: Goal) => goal.id === 'goal-weight-demo').stabilization
+          .consecutiveQualifyingDays,
+      ).toBe(1);
+
+      const approve2 = await vapi
+        .post(`/api/verifier/weight-logs/${log2.body.weightLog.id}/approve`)
+        .send({});
+      expect(approve2.status).toBe(200);
+      expect(approve2.body.unlockedMilestones).toEqual([]);
+      expect(
+        approve2.body.bootstrap.goals.find((goal: Goal) => goal.id === 'goal-weight-demo').stabilization
+          .consecutiveQualifyingDays,
+      ).toBe(2);
+
+      const approve3 = await vapi
+        .post(`/api/verifier/weight-logs/${log3.body.weightLog.id}/approve`)
+        .send({ verifiedWeightKg: 71.0, verifiedBy: 'verifier-1' });
+      expect(approve3.status).toBe(200);
+      expect(approve3.body.weightLog.verificationStatus).toBe('verified');
+      expect(approve3.body.unlockedMilestones.map((item: Milestone) => item.id)).toEqual([
+        'milestone-weight-72',
+      ]);
+      const bs3 = approve3.body.bootstrap as BootstrapResponse;
+      expect(bs3.buckets.find((bucket) => bucket.id === 'general')!.balance).toBe(100);
+      expect(bs3.stats.shardsBalance).toBe(1);
+      expect(
+        bs3.goals.find((goal) => goal.id === 'goal-weight-demo')!.stabilization,
+      ).toMatchObject({
+        nextMilestoneId: 'milestone-weight-70',
+        consecutiveQualifyingDays: 0,
+      });
+
+      vctx.advanceDays(1);
+      const png4 = pngBuffer(4);
+      const log4 = await player
+        .post('/api/goals/goal-weight-demo/weight')
+        .send({ weightKg: 69.9, photoBase64: photoDataUrl(png4) });
+      expect(log4.status).toBe(200);
+      const rejected = await vapi
+        .post(`/api/verifier/weight-logs/${log4.body.weightLog.id}/reject`)
+        .send({ reason: '照片模糊', verifiedBy: 'verifier-1' });
+      expect(rejected.status).toBe(200);
+      expect(rejected.body.weightLog).toMatchObject({
+        verificationStatus: 'rejected',
+        reviewNote: '照片模糊',
+        verifiedAt: null,
+      });
+      expect(
+        rejected.body.bootstrap.goals.find((goal: Goal) => goal.id === 'goal-weight-demo').stabilization
+          .consecutiveQualifyingDays,
+      ).toBe(0);
+      expect(
+        rejected.body.bootstrap.goals
+          .find((goal: Goal) => goal.id === 'goal-weight-demo')
+          .milestones.find((milestone: Milestone) => milestone.id === 'milestone-weight-70')!.completed,
+      ).toBe(false);
+
+      // With verifier disabled, photos stay optional and logs auto-verify.
+      const openCtx = createTestContext();
+      try {
+        const openCookie = await login(openCtx);
+        const openPlayer = authed(openCtx, openCookie);
+        const openBoot = await openPlayer.get('/api/bootstrap');
+        expect(openBoot.body.verifierEnabled).toBe(false);
+        const noPhoto = await openPlayer
+          .post('/api/goals/goal-weight-demo/weight')
+          .send({ weightKg: 71.5 });
+        expect(noPhoto.status).toBe(200);
+        expect(noPhoto.body.weightLog).toMatchObject({
+          verificationStatus: 'verified',
+          hasPhoto: false,
+          photoUrl: null,
+          verifiedAt: openCtx.getNow().toISOString(),
+        });
+        openCtx.advanceDays(1);
+        const openPng = pngBuffer(9);
+        const withPhoto = await openPlayer
+          .post('/api/goals/goal-weight-demo/weight')
+          .send({ weightKg: 71.4, photoBase64: photoDataUrl(openPng) });
+        expect(withPhoto.status).toBe(200);
+        expect(withPhoto.body.weightLog).toMatchObject({
+          verificationStatus: 'verified',
+          hasPhoto: true,
+        });
+        openCtx.advanceDays(1);
+        const duplicateOpen = await openPlayer
+          .post('/api/goals/goal-weight-demo/weight')
+          .send({ weightKg: 71.3, photoBase64: photoDataUrl(openPng) });
+        expect(duplicateOpen.status).toBe(409);
+        expect(duplicateOpen.body.error).toBe('DUPLICATE_PHOTO');
+      } finally {
+        openCtx.db.close();
+      }
+    } finally {
+      vctx.db.close();
+    }
+  });
+});
+
+describe('v2 untracked spend audit freeze', () => {
+  it('freezes redemptions for 72h without creating a negative balance and lifts automatically', async () => {
+    const vctx = createTestContext({ verifierApiKey: VERIFIER_KEY });
+    try {
+      const vapi = verifierApi(vctx);
+      const playerCookie = await login(vctx);
+      const player = authed(vctx, playerCookie);
+      await earnGeneral45(player);
+
+      const future = await vapi
+        .post('/api/verifier/audit/untracked-spend')
+        .send({ amount: 10, summary: '未来支出', occurredDate: '2026-03-03' });
+      expect(future.status).toBe(400);
+      expect(future.body.error).toBe('INVALID_DATE');
+
+      const wishRes = await player
+        .post('/api/wishes')
+        .send({ title: '咖啡机', price: 20, bucketId: 'general', coolingHours: 0 });
+      expect(wishRes.status).toBe(200);
+      const wishId = wishRes.body.wish.id as string;
+
+      const audit = await vapi
+        .post('/api/verifier/audit/untracked-spend')
+        .send({ amount: 88, summary: '现金咖啡' });
+      expect(audit.status).toBe(200);
+      expect(audit.body.record).toMatchObject({
+        amount: 88,
+        summary: '现金咖啡',
+        occurredDate: '2026-03-02',
+        freezeUntil: '2026-03-05T04:00:00.000Z',
+        createdAt: '2026-03-02T04:00:00.000Z',
+      });
+      const bs = audit.body.bootstrap as BootstrapResponse;
+      expect(bs.stats.redemptionFreezeUntil).toBe('2026-03-05T04:00:00.000Z');
+      expect(bs.untrackedSpends).toHaveLength(1);
+      expect(bs.untrackedSpends[0]).toMatchObject({
+        id: audit.body.record.id,
+        amount: 88,
+        summary: '现金咖啡',
+      });
+      // No negative balance and no ledger deduction.
+      expect(bs.buckets.find((bucket) => bucket.id === 'general')!.balance).toBe(45);
+      expect(bs.stats.totalBalance).toBe(45);
+      expect(bs.stats.totalEarned).toBe(45);
+
+      const frozen = await player.post(`/api/wishes/${wishId}/redeem`).send({});
+      expect(frozen.status).toBe(409);
+      expect(frozen.body.error).toBe('REDEMPTION_FROZEN');
+
+      vctx.advanceHours(71);
+      const stillFrozen = await player.post(`/api/wishes/${wishId}/redeem`).send({});
+      expect(stillFrozen.status).toBe(409);
+      expect(stillFrozen.body.error).toBe('REDEMPTION_FROZEN');
+
+      vctx.advanceHours(2);
+      const redeemed = await player.post(`/api/wishes/${wishId}/redeem`).send({});
+      expect(redeemed.status).toBe(200);
+      expect(
+        redeemed.body.bootstrap.buckets.find((bucket: Bucket) => bucket.id === 'general').balance,
+      ).toBe(25);
+      expect(redeemed.body.bootstrap.stats.redemptionFreezeUntil).toBeNull();
+
+      const custom = await vapi
+        .post('/api/verifier/audit/untracked-spend')
+        .send({ amount: 5, summary: '小额', occurredDate: '2026-03-04', freezeHours: 24 });
+      expect(custom.status).toBe(200);
+      expect(custom.body.record).toMatchObject({
+        occurredDate: '2026-03-04',
+        freezeUntil: '2026-03-06T05:00:00.000Z',
+      });
+      expect(custom.body.bootstrap.stats.redemptionFreezeUntil).toBe('2026-03-06T05:00:00.000Z');
+      expect(custom.body.bootstrap.untrackedSpends).toHaveLength(2);
+    } finally {
+      vctx.db.close();
+    }
+  });
+});
+
+describe('v2 verifier project sync and focus tasks', () => {
+  it('silently upserts radar projects with health and supports focus task submit/approve/reject/replace', async () => {
+    const vctx = createTestContext({ verifierApiKey: VERIFIER_KEY });
+    try {
+      const vapi = verifierApi(vctx);
+      const playerCookie = await login(vctx);
+      const player = authed(vctx, playerCookie);
+      const baseNow = vctx.getNow();
+      const isoDaysAgo = (days: number): string =>
+        new Date(baseNow.getTime() - days * 86_400_000).toISOString();
+
+      const projects = [
+        {
+          externalId: 'proj-fresh',
+          title: 'Fresh Dev',
+          category: 'dev',
+          status: 'active',
+          heartbeatDays: 3,
+          lastActivityAt: isoDaysAgo(1),
+          summary: 'healthy',
+          nextAction: 'ship',
+        },
+        {
+          externalId: 'proj-attn',
+          title: 'Ops Attn',
+          category: 'ops',
+          status: 'active',
+          heartbeatDays: 3,
+          lastActivityAt: isoDaysAgo(6),
+          summary: 'delayed',
+          nextAction: 'follow up',
+        },
+        {
+          externalId: 'proj-quiet',
+          title: 'Quiet Creative',
+          category: 'creative',
+          status: 'waiting',
+          heartbeatDays: 2,
+          lastActivityAt: isoDaysAgo(10),
+          sourceUrl: 'https://example.com/quiet',
+        },
+      ];
+      const focusTasks = [
+        {
+          externalId: 'ft-1',
+          projectExternalId: 'proj-attn',
+          projectTitle: 'Ops Attn',
+          title: '跟进急单',
+          priorityScore: 95,
+          isUrgent: true,
+          dueAt: '2026-03-05T00:00:00.000Z',
+          baseRewardAmount: 100,
+          starterBonusAmount: 20,
+          rewardShards: 1,
+          bucketId: 'tech',
+          source: 'workspace-sync',
+          reason: '客户等待',
+        },
+        {
+          externalId: 'ft-2',
+          projectExternalId: 'proj-fresh',
+          projectTitle: 'Fresh Dev',
+          title: '继续开发',
+          priorityScore: 70,
+          baseRewardAmount: 60,
+          starterBonusAmount: 15,
+          rewardShards: 0,
+          source: 'workspace-sync',
+        },
+        {
+          externalId: 'ft-3',
+          projectExternalId: 'proj-quiet',
+          title: '整理创意',
+          priorityScore: 40,
+          baseRewardAmount: 40,
+          source: 'workspace-sync',
+        },
+      ];
+
+      const synced = await vapi
+        .post('/api/verifier/sync-projects')
+        .send({ projects, focusTasks });
+      expect(synced.status).toBe(200);
+      expect(synced.body.ok).toBe(true);
+      expect(synced.body.syncedProjects).toBe(3);
+      expect(synced.body.syncedFocusTasks).toBe(3);
+      let bs = synced.body.bootstrap as BootstrapResponse;
+      expect(bs.radarProjects).toHaveLength(3);
+      const radarByExt = (externalId: string): RadarProject =>
+        bs.radarProjects.find((project) => project.externalId === externalId)!;
+      expect(radarByExt('proj-fresh')).toMatchObject({
+        daysSinceActivity: 1,
+        health: 'fresh',
+        heartbeatDays: 3,
+        summary: 'healthy',
+        nextAction: 'ship',
+      });
+      expect(radarByExt('proj-attn')).toMatchObject({ daysSinceActivity: 6, health: 'attention' });
+      expect(radarByExt('proj-quiet')).toMatchObject({
+        daysSinceActivity: 10,
+        health: 'quiet',
+        sourceUrl: 'https://example.com/quiet',
+      });
+      expect(bs.focusTasks).toHaveLength(3);
+      const task1 = bs.focusTasks.find((task) => task.externalId === 'ft-1')!;
+      expect(task1).toMatchObject({
+        projectExternalId: 'proj-attn',
+        projectTitle: 'Ops Attn',
+        title: '跟进急单',
+        priorityScore: 95,
+        isUrgent: true,
+        dueAt: '2026-03-05T00:00:00.000Z',
+        baseRewardAmount: 100,
+        starterBonusAmount: 20,
+        rewardShards: 1,
+        bucketId: 'tech',
+        source: 'workspace-sync',
+        reason: '客户等待',
+        status: 'active',
+        submittedAt: null,
+        completedAt: null,
+      });
+      const task2 = bs.focusTasks.find((task) => task.externalId === 'ft-2')!;
+      expect(task2.bucketId).toBe('general');
+      expect(task2.dueAt).toBeNull();
+      const task3 = bs.focusTasks.find((task) => task.externalId === 'ft-3')!;
+
+      // Re-sync updates in place without duplicating rows.
+      const updatedProject = {
+        ...projects[0],
+        title: 'Fresh Dev Updated',
+        lastActivityAt: isoDaysAgo(0),
+      };
+      const resynced = await vapi
+        .post('/api/verifier/sync-projects')
+        .send({ projects: [updatedProject, projects[1], projects[2]], focusTasks });
+      expect(resynced.status).toBe(200);
+      bs = resynced.body.bootstrap as BootstrapResponse;
+      expect(bs.radarProjects).toHaveLength(3);
+      expect(bs.radarProjects.find((project) => project.externalId === 'proj-fresh')).toMatchObject({
+        title: 'Fresh Dev Updated',
+        daysSinceActivity: 0,
+        health: 'fresh',
+      });
+      expect(bs.focusTasks).toHaveLength(3);
+      expect(bs.focusTasks.find((task) => task.externalId === 'ft-1')!.id).toBe(task1.id);
+
+      const submitted = await player
+        .post(`/api/focus-tasks/${task1.id}/submit`)
+        .send({ note: '已联系客户', evidenceUrl: 'https://example.com/evidence' });
+      expect(submitted.status).toBe(200);
+      expect(submitted.body.focusTask).toMatchObject({
+        status: 'pending_review',
+        submissionNote: '已联系客户',
+        evidenceUrl: 'https://example.com/evidence',
+        submittedAt: vctx.getNow().toISOString(),
+      });
+      const duplicateSubmit = await player.post(`/api/focus-tasks/${task1.id}/submit`).send({});
+      expect(duplicateSubmit.status).toBe(409);
+      expect(duplicateSubmit.body.error).toBe('FOCUS_TASK_NOT_ACTIVE');
+
+      const pending = await vapi.get('/api/verifier/pending');
+      expect(pending.body.pendingFocusTasks.map((task: FocusTask) => task.id)).toEqual([task1.id]);
+
+      // Approve ft-1 without starter bonus: 100 total -> 70/30 split by default.
+      const approve1 = await vapi
+        .post(`/api/verifier/focus-tasks/${task1.id}/approve`)
+        .send({
+          evidenceType: 'screenshot',
+          evidenceSummary: '客户确认',
+          evidenceHash: 'hash-1',
+          verifiedBy: 'verifier-1',
+        });
+      expect(approve1.status).toBe(200);
+      expect(approve1.body.focusTask).toMatchObject({
+        status: 'completed',
+        reviewNote: '',
+        completedAt: vctx.getNow().toISOString(),
+      });
+      expect(approve1.body.escrow).toMatchObject({
+        sourceType: 'focus_task',
+        refId: task1.id,
+        amount: 30,
+        releaseAt: '2026-03-04T04:00:00.000Z',
+      });
+      bs = approve1.body.bootstrap as BootstrapResponse;
+      expect(bs.buckets.find((bucket) => bucket.id === 'tech')!.balance).toBe(70);
+      expect(bs.stats.escrowBalance).toBe(30);
+      expect(bs.stats.shardsBalance).toBe(1);
+      expect(bs.recentLedger[0]).toMatchObject({
+        type: 'focus_task',
+        amountDelta: 70,
+        shardsDelta: 1,
+        bucketId: 'tech',
+        refId: task1.id,
+      });
+
+      // Reject and resubmit ft-3, then approve without starter bonus and without split.
+      await player.post(`/api/focus-tasks/${task3.id}/submit`).send({ note: '初稿' });
+      const reject3 = await vapi
+        .post(`/api/verifier/focus-tasks/${task3.id}/reject`)
+        .send({ reason: '证据不足', verifiedBy: 'verifier-1' });
+      expect(reject3.status).toBe(200);
+      expect(reject3.body.focusTask).toMatchObject({ status: 'active', reviewNote: '证据不足' });
+      await player.post(`/api/focus-tasks/${task3.id}/submit`).send({ note: '补充证据' });
+      const approve3 = await vapi
+        .post(`/api/verifier/focus-tasks/${task3.id}/approve`)
+        .send({
+          evidenceType: 'link',
+          evidenceSummary: '已整理',
+          includeStarterBonus: false,
+          splitRelease: false,
+        });
+      expect(approve3.status).toBe(200);
+      expect(approve3.body.escrow).toBeNull();
+      expect(
+        approve3.body.bootstrap.buckets.find((bucket: Bucket) => bucket.id === 'general').balance,
+      ).toBe(40);
+      expect(approve3.body.bootstrap.stats.escrowBalance).toBe(30);
+
+      // ft-2 with starter bonus: 60 + 15 = 75 (< 100, no split).
+      await player.post(`/api/focus-tasks/${task2.id}/submit`).send({});
+      const approve2 = await vapi
+        .post(`/api/verifier/focus-tasks/${task2.id}/approve`)
+        .send({
+          evidenceType: 'log',
+          evidenceSummary: 'done',
+          includeStarterBonus: true,
+        });
+      expect(approve2.status).toBe(200);
+      expect(approve2.body.escrow).toBeNull();
+      expect(
+        approve2.body.bootstrap.buckets.find((bucket: Bucket) => bucket.id === 'general').balance,
+      ).toBe(115);
+
+      // replaceFocusTasks archives stale active tasks but keeps completed history.
+      const extra = await vapi.post('/api/verifier/sync-projects').send({
+        projects,
+        focusTasks: [
+          {
+            ...focusTasks[0],
+            externalId: 'ft-4',
+            projectTitle: 'Temp',
+            title: '临时任务',
+            priorityScore: 20,
+            bucketId: 'general',
+          },
+        ],
+      });
+      expect(extra.status).toBe(200);
+      const task4 = (extra.body.bootstrap as BootstrapResponse).focusTasks.find(
+        (task) => task.externalId === 'ft-4',
+      )!;
+      expect(task4.status).toBe('active');
+
+      const replaced = await vapi.post('/api/verifier/sync-projects').send({
+        projects,
+        focusTasks: [focusTasks[0]],
+        replaceFocusTasks: true,
+      });
+      expect(replaced.status).toBe(200);
+      const replacedBs = replaced.body.bootstrap as BootstrapResponse;
+      expect(replacedBs.focusTasks).toHaveLength(4);
+      expect(replacedBs.focusTasks.find((task) => task.externalId === 'ft-4')!.status).toBe('archived');
+      expect(replacedBs.focusTasks.find((task) => task.externalId === 'ft-1')!.status).toBe('completed');
+
+      // Focus-task escrow matures and releases automatically after 48h.
+      vctx.advanceHours(48);
+      const released = await player.get('/api/bootstrap');
+      expect(released.body.stats.escrowBalance).toBe(0);
+      expect(released.body.buckets.find((bucket: Bucket) => bucket.id === 'tech').balance).toBe(100);
+      expect(released.body.recentLedger[0]).toMatchObject({
+        type: 'escrow_release',
+        amountDelta: 30,
+      });
+    } finally {
+      vctx.db.close();
+    }
+  });
+
+  it('creates verifier wishes with automatic price-tier cooling and shards', async () => {
+    const vctx = createTestContext({ verifierApiKey: VERIFIER_KEY });
+    try {
+      const vapi = verifierApi(vctx);
+      const cheap = await vapi.post('/api/verifier/wishes').send({ title: '小物', price: 50 });
+      expect(cheap.status).toBe(200);
+      expect(cheap.body.wish).toMatchObject({
+        title: '小物',
+        price: 50,
+        bucketId: 'general',
+        shardsRequired: 0,
+        coolingHours: 72,
+        status: 'pending',
+      });
+
+      const mid = await vapi
+        .post('/api/verifier/wishes')
+        .send({ title: '中件', price: 200, bucketId: 'tech' });
+      expect(mid.status).toBe(200);
+      expect(mid.body.wish).toMatchObject({
+        bucketId: 'tech',
+        shardsRequired: 1,
+        coolingHours: 72,
+      });
+
+      const big = await vapi.post('/api/verifier/wishes').send({ title: '大件', price: 1200 });
+      expect(big.status).toBe(200);
+      expect(big.body.wish).toMatchObject({ shardsRequired: 3, coolingHours: 168 });
+
+      const explicit = await vapi.post('/api/verifier/wishes').send({
+        title: '定制',
+        price: 1200,
+        shardsRequired: 0,
+        coolingHours: 12,
+      });
+      expect(explicit.status).toBe(200);
+      expect(explicit.body.wish).toMatchObject({ shardsRequired: 0, coolingHours: 12 });
+    } finally {
+      vctx.db.close();
+    }
+  });
+});
+
+describe('v2 adversarial review regressions', () => {
+  it('reverses overflow credit and minted overflow shards atomically on check-in undo (blocks shard farming)', async () => {
+    const vctx = createTestContext({ authRequired: false });
+    try {
+      // Lower monthly cap to 1 so action-core-project (reward 15) creates 1 cash + 14 overflow -> push over 150
+      vctx.db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('monthly_base_budget_cap', '1')").run();
+      vctx.db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('overflow_credit', '140')").run();
+
+      const c1 = await request(vctx.app)
+        .post('/api/actions/action-core-project/checkin')
+        .set(CSRF_HEADER)
+        .send({});
+      expect(c1.status).toBe(200);
+      // 1 cash + (140 + 14 = 154) -> +1 shard, overflowCredit = 4
+      expect(c1.body.bootstrap.stats.shardsBalance).toBe(1);
+      expect(c1.body.bootstrap.stats.monthlyBudget.overflowCredit).toBe(4);
+      expect(c1.body.bootstrap.buckets.find((b: Bucket) => b.id === 'general').balance).toBe(1);
+
+      // Undoing must reverse cash, the +1 shard, and restore overflowCredit back to 140
+      const u1 = await request(vctx.app)
+        .delete(`/api/checkins/${c1.body.checkin.id}`)
+        .set(CSRF_HEADER);
+      expect(u1.status).toBe(200);
+      expect(u1.body.bootstrap.stats.shardsBalance).toBe(0);
+      expect(u1.body.bootstrap.stats.monthlyBudget.overflowCredit).toBe(140);
+      expect(u1.body.bootstrap.buckets.find((b: Bucket) => b.id === 'general').balance).toBe(0);
+
+      // Re-checking in and spending the shard must block undo with 409 INSUFFICIENT_SHARDS
+      const c2 = await request(vctx.app)
+        .post('/api/actions/action-core-project/checkin')
+        .set(CSRF_HEADER)
+        .send({});
+      expect(c2.status).toBe(200);
+      expect(c2.body.bootstrap.stats.shardsBalance).toBe(1);
+
+      const wish = await request(vctx.app)
+        .post('/api/wishes')
+        .set(CSRF_HEADER)
+        .send({ title: '碎片兑换物', price: 0, bucketId: 'general', shardsRequired: 1, coolingHours: 0 });
+      expect(wish.status).toBe(200);
+      const redeemed = await request(vctx.app)
+        .post(`/api/wishes/${wish.body.wish.id}/redeem`)
+        .set(CSRF_HEADER)
+        .send({});
+      expect(redeemed.status).toBe(200);
+      expect(redeemed.body.bootstrap.stats.shardsBalance).toBe(0);
+
+      const blockedUndo = await request(vctx.app)
+        .delete(`/api/checkins/${c2.body.checkin.id}`)
+        .set(CSRF_HEADER);
+      expect(blockedUndo.status).toBe(409);
+      expect(blockedUndo.body.error).toBe('INSUFFICIENT_SHARDS');
+    } finally {
+      vctx.db.close();
+    }
+  });
+
+  it('rejects arbitrary garbage bytes that only carry PNG/JPEG/WebP magic prefixes', async () => {
+    const vctx = createTestContext({ verifierApiKey: VERIFIER_KEY });
+    try {
+      const playerCookie = await login(vctx);
+      const player = authed(vctx, playerCookie);
+
+      const fakePng = Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        Buffer.from('arbitrary-garbage-not-a-real-png'),
+      ]);
+      const fakeJpeg = Buffer.concat([
+        Buffer.from([0xff, 0xd8, 0xff, 0xe0]),
+        Buffer.from('arbitrary-garbage-not-a-real-jpeg'),
+      ]);
+      const fakeWebp = Buffer.concat([
+        Buffer.from('RIFF'),
+        Buffer.from([0x20, 0x00, 0x00, 0x00]),
+        Buffer.from('WEBP'),
+        Buffer.from('arbitrary-garbage-not-a-real-webp'),
+      ]);
+
+      for (const [buf, mime] of [
+        [fakePng, 'image/png'],
+        [fakeJpeg, 'image/jpeg'],
+        [fakeWebp, 'image/webp'],
+      ] as const) {
+        const res = await player
+          .post('/api/goals/goal-weight-demo/weight')
+          .send({ weightKg: 71.5, photoBase64: photoDataUrl(buf, mime) });
+        expect(res.status).toBe(400);
+        expect(res.body.error).toBe('INVALID_PHOTO');
+      }
+    } finally {
+      vctx.db.close();
+    }
+  });
+
+  it('blocks overwriting a verified weight log and blocks reusing the same photo hash on the same date', async () => {
+    const vctx = createTestContext({ verifierApiKey: VERIFIER_KEY });
+    try {
+      const playerCookie = await login(vctx);
+      const player = authed(vctx, playerCookie);
+      const vapi = verifierApi(vctx);
+
+      const p1 = pngBuffer(301);
+      const first = await player
+        .post('/api/goals/goal-weight-demo/weight')
+        .send({ weightKg: 71.8, photoBase64: photoDataUrl(p1) });
+      expect(first.status).toBe(200);
+
+      // Re-posting the same date with the identical photo hash while still pending must fail 409 DUPLICATE_PHOTO
+      const samePhotoSameDay = await player
+        .post('/api/goals/goal-weight-demo/weight')
+        .send({ weightKg: 71.2, photoBase64: photoDataUrl(p1) });
+      expect(samePhotoSameDay.status).toBe(409);
+      expect(samePhotoSameDay.body.error).toBe('DUPLICATE_PHOTO');
+
+      // Approve the log -> verified logs cannot be overwritten even with a brand-new photo!
+      const approved = await vapi
+        .post(`/api/verifier/weight-logs/${first.body.weightLog.id}/approve`)
+        .send({ verifiedWeightKg: 71.8 });
+      expect(approved.status).toBe(200);
+
+      const p2 = pngBuffer(302);
+      const overwriteVerified = await player
+        .post('/api/goals/goal-weight-demo/weight')
+        .send({ weightKg: 70.0, photoBase64: photoDataUrl(p2) });
+      expect(overwriteVerified.status).toBe(409);
+      expect(overwriteVerified.body.error).toBe('WEIGHT_LOG_VERIFIED');
+    } finally {
+      vctx.db.close();
     }
   });
 });

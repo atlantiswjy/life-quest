@@ -228,6 +228,10 @@ export function createCsrfGuard(allowedOrigins: string[]): RequestHandler {
       next();
       return;
     }
+    if (req.path === '/api/verifier' || req.path.startsWith('/api/verifier/')) {
+      next();
+      return;
+    }
 
     const requestedWith = req.get('x-requested-with');
     if (!requestedWith || requestedWith.trim().toLowerCase() !== 'fetch') {

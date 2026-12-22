@@ -2,6 +2,8 @@ import type {
   AuthStatusResponse,
   BootstrapResponse,
   CheckinMutationResponse,
+  FocusTask,
+  Milestone,
   MilestoneCompleteResponse,
   WeightLogMutationResponse,
 } from "../shared/types";
@@ -106,10 +108,24 @@ export const rest = {
   undoCheckin: (checkinId: string) => api.delete<{ ok: true; bootstrap: BootstrapResponse }>(
     `/api/checkins/${encodeURIComponent(checkinId)}`,
   ),
-  logWeight: (goalId: string, body: { weightKg: number; note?: string }) =>
+  logWeight: (
+    goalId: string,
+    body: { weightKg: number; date?: string; note?: string; photoBase64?: string },
+  ) =>
     api.post<WeightLogMutationResponse>(`/api/goals/${encodeURIComponent(goalId)}/weight`, body),
   completeMilestone: (milestoneId: string) =>
     api.post<MilestoneCompleteResponse>(`/api/milestones/${encodeURIComponent(milestoneId)}/complete`, {}),
+  submitMilestone: (milestoneId: string, body: { note?: string; evidenceUrl?: string } = {}) =>
+    api.post<{ milestone: Milestone; bootstrap: BootstrapResponse }>(
+      `/api/milestones/${encodeURIComponent(milestoneId)}/submit`,
+      body,
+    ),
+  submitFocusTask: (focusTaskId: string, body: { note?: string; evidenceUrl?: string } = {}) =>
+    api.post<{ focusTask: FocusTask; bootstrap: BootstrapResponse }>(
+      `/api/focus-tasks/${encodeURIComponent(focusTaskId)}/submit`,
+      body,
+    ),
+  weightLogPhotoUrl: (weightLogId: string) => `/api/weight-logs/${encodeURIComponent(weightLogId)}/photo`,
   redeemWish: (wishId: string) =>
     api.post<{ wish: import("../shared/types").WishItem; bootstrap: BootstrapResponse }>(
       `/api/wishes/${encodeURIComponent(wishId)}/redeem`,

@@ -21,6 +21,7 @@ export function ActionFormModal({
   const [maxPerDay, setMaxPerDay] = useState(action ? String(action.maxPerDay) : "1");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const rewardsLocked = data.verifierEnabled;
 
   const buckets = sortByOrder(data.buckets).filter((bucket) => !bucket.archived);
   const goals = sortByOrder(data.goals).filter((goal) => goal.status === "active");
@@ -81,6 +82,7 @@ export function ActionFormModal({
               min={1}
               step={1}
               value={rewardAmount}
+              disabled={rewardsLocked}
               onChange={(event) => setRewardAmount(event.target.value)}
             />
           </Field>
@@ -95,6 +97,9 @@ export function ActionFormModal({
             />
           </Field>
         </div>
+        {rewardsLocked && (
+          <p className="text-xs text-stone-400 dark:text-slate-500">奖励额度由规则锁定</p>
+        )}
         <Field label="攒入额度池">
           <SelectInput value={bucketId} onChange={(event) => setBucketId(event.target.value)}>
             {buckets.map((bucket: Bucket) => (

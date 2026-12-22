@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import express, { type Express, type NextFunction, type Request, type RequestHandler, type Response } from 'express';
@@ -24,21 +25,36 @@ import {
 import {
   archiveAction,
   archiveGoal,
+  approveFocusTask,
+  approveMilestone,
+  approveWeightLog,
+  auditUntrackedSpend,
   completeMilestone,
   createAction,
   createBucket,
   createGoal,
   createMilestone,
+  createVerifierWish,
   createWish,
   deleteMilestone,
   deleteWish,
   exportData,
   getBootstrap,
+  getVerifierPending,
+  getWeightPhoto,
   HttpError,
   logWeight,
   recordCheckin,
+  recordRevenue,
   redeemWish,
+  rejectFocusTask,
+  rejectMilestone,
+  rejectWeightLog,
+  releaseMatureEscrow,
   resistWish,
+  submitFocusTask,
+  submitMilestone,
+  syncProjects,
   transferBucket,
   undoCheckin,
   updateAction,
@@ -61,6 +77,7 @@ export interface CreateAppOptions {
   now?: () => Date;
   staticDir?: string | null;
   serveStatic?: boolean;
+  verifierApiKey?: string;
 }
 
 const colorSchema = z.enum(['amber', 'indigo', 'emerald', 'rose', 'sky', 'violet']);
@@ -122,6 +139,7 @@ const weightLogSchema = z.object({
   weightKg: z.number().finite().min(25).max(300),
   date: z.string().optional(),
   note: z.string().max(500).optional(),
+  photoBase64: z.string().max(8_000_000).optional(),
 });
 
 const milestoneInputSchema = z.object({
@@ -193,6 +211,107 @@ const updateWishSchema = z.object({
   note: z.string().max(2000).optional(),
 });
 
+const submitSchema = z.object({
+  note: z.string().max(2000).optional(),
+  evidenceUrl: z.string().max(2048).optional(),
+});
+
+const radarCategorySchema = z.enum(['urgent', 'ops', 'dev', 'creative', 'life']);
+const radarStatusSchema = z.enum(['active', 'waiting', 'paused', 'done']);
+
+const evidenceApproveSchema = z.object({
+  evidenceType: z.string().trim().min(1).max(100),
+  evidenceSummary: z.string().trim().min(1).max(2000),
+  evidenceHash: z.string().trim().max(256).optional(),
+  verifiedBy: z.string().trim().max(200).optional(),
+});
+
+const milestoneApproveSchema = evidenceApproveSchema.extend({
+  splitRelease: z.boolean().optional(),
+});
+
+const rejectSchema = z.object({
+  reason: z.string().trim().min(1).max(2000),
+  verifiedBy: z.string().trim().max(200).optional(),
+});
+
+const weightApproveSchema = z.object({
+  verifiedWeightKg: z.number().finite().min(25).max(300).optional(),
+  verifiedBy: z.string().trim().max(200).optional(),
+  note: z.string().max(2000).optional(),
+});
+
+const focusTaskApproveSchema = evidenceApproveSchema.extend({
+  includeStarterBonus: z.boolean().optional(),
+  splitRelease: z.boolean().optional(),
+});
+
+const revenueSchema = z.object({
+  source: z.string().trim().min(1).max(200),
+  netRevenue: z.number().int().min(0).max(1_000_000_000_000),
+  commissionRate: z.number().finite().min(0.05).max(0.3).optional(),
+  bucketId: z.string().min(1).nullable().optional(),
+  summary: z.string().max(2000).optional(),
+  evidenceHash: z.string().trim().max(256).optional(),
+  verifiedBy: z.string().trim().max(200).optional(),
+});
+
+const syncProjectSchema = z.object({
+  externalId: z.string().trim().min(1).max(200),
+  title: z.string().trim().min(1).max(200),
+  category: radarCategorySchema,
+  status: radarStatusSchema,
+  heartbeatDays: z.number().int().min(1).max(365),
+  lastActivityAt: z.string().min(1).refine((value) => !Number.isNaN(Date.parse(value)), '时间格式不正确'),
+  summary: z.string().max(2000).optional(),
+  nextAction: z.string().max(2000).optional(),
+  sourceUrl: z.string().trim().max(2048).optional(),
+});
+
+const syncFocusTaskSchema = z.object({
+  externalId: z.string().trim().min(1).max(200),
+  projectExternalId: z.string().trim().max(200).nullable().optional(),
+  projectTitle: z.string().trim().max(200).optional(),
+  title: z.string().trim().min(1).max(200),
+  priorityScore: z.number().finite().min(0).max(1_000_000),
+  isUrgent: z.boolean().optional(),
+  dueAt: z
+    .string()
+    .refine((value) => !Number.isNaN(Date.parse(value)), '时间格式不正确')
+    .nullable()
+    .optional(),
+  baseRewardAmount: z.number().int().min(0).max(1_000_000),
+  starterBonusAmount: z.number().int().min(0).max(1_000_000).optional(),
+  rewardShards: z.number().int().min(0).max(10_000).optional(),
+  bucketId: z.string().min(1).nullable().optional(),
+  source: z.string().trim().max(100).optional(),
+  reason: z.string().max(2000).optional(),
+});
+
+const syncProjectsSchema = z.object({
+  projects: z.array(syncProjectSchema).max(500),
+  focusTasks: z.array(syncFocusTaskSchema).max(100).optional(),
+  replaceFocusTasks: z.boolean().optional(),
+});
+
+const verifierWishSchema = z.object({
+  title: z.string().trim().min(1).max(200),
+  price: z.number().int().min(0).max(100_000_000),
+  bucketId: z.string().min(1).nullable().optional(),
+  shardsRequired: z.number().int().min(0).max(10_000).optional(),
+  coolingHours: z.number().int().min(0).max(24 * 365).optional(),
+  imageUrl: optionalHttpUrl,
+  productUrl: optionalHttpUrl,
+  note: z.string().max(2000).optional(),
+});
+
+const untrackedSpendSchema = z.object({
+  amount: z.number().int().min(0).max(1_000_000_000),
+  summary: z.string().trim().min(1).max(2000),
+  occurredDate: z.string().optional(),
+  freezeHours: z.number().int().min(1).max(24 * 365).optional(),
+});
+
 function isBodyParserError(err: unknown): err is { status?: number; type?: string } {
   if (!err || typeof err !== 'object') return false;
   const type = (err as { type?: unknown }).type;
@@ -247,6 +366,10 @@ export function createApp(options: CreateAppOptions = {}): Express {
       .filter(Boolean);
   const now = options.now ?? (() => new Date());
   const rateLimiter = new LoginRateLimiter(options.rateLimit);
+  const verifierApiKey = (
+    options.verifierApiKey !== undefined ? options.verifierApiKey : (process.env.VERIFIER_API_KEY ?? '')
+  ).trim();
+  const verifierEnabled = Boolean(verifierApiKey);
 
   const app = express();
   app.disable('x-powered-by');
@@ -254,6 +377,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
   app.locals.db = db;
   app.locals.authRequired = authRequired;
   app.locals.loginRateLimiter = rateLimiter;
+  app.locals.verifierEnabled = verifierEnabled;
 
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -262,7 +386,15 @@ export function createApp(options: CreateAppOptions = {}): Express {
     next();
   });
 
-  app.use(express.json({ limit: '1mb' }));
+  const standardJsonParser = express.json({ limit: '2mb' });
+  const photoJsonParser = express.json({ limit: '8mb' });
+  app.use((req, res, next) => {
+    if (req.method === 'POST' && /^\/api\/goals\/[^/]+\/weight\/?$/.test(req.path)) {
+      photoJsonParser(req, res, next);
+    } else {
+      standardJsonParser(req, res, next);
+    }
+  });
   app.use(createCsrfGuard(allowedOrigins));
 
   const getAuthSession = (req: Request) => {
@@ -352,111 +484,257 @@ export function createApp(options: CreateAppOptions = {}): Express {
     res.json({ ok: true });
   });
 
+  const sendWeightPhoto = (res: Response, weightLogId: string) => {
+    const photo = getWeightPhoto(db, weightLogId);
+    if (!photo) {
+      res.status(404).json({ error: 'PHOTO_NOT_FOUND', message: '体重秤照片不存在' });
+      return;
+    }
+    res.setHeader('Content-Type', photo.mime);
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    res.status(200).send(photo.buffer);
+  };
+
+  const requireVerifier: RequestHandler = (req, res, next) => {
+    if (!verifierEnabled) {
+      res.status(503).json({ error: 'VERIFIER_DISABLED', message: '验证器 API 未启用' });
+      return;
+    }
+    const header = req.get('authorization') ?? '';
+    const match = /^Bearer\s+(.+)$/i.exec(header.trim());
+    const provided = match ? match[1].trim() : '';
+    if (!provided) {
+      res.status(401).json({ error: 'UNAUTHORIZED', message: '缺少验证器令牌' });
+      return;
+    }
+    const expectedDigest = createHash('sha256').update(verifierApiKey).digest();
+    const providedDigest = createHash('sha256').update(provided).digest();
+    if (!timingSafeEqual(expectedDigest, providedDigest)) {
+      res.status(401).json({ error: 'UNAUTHORIZED', message: '验证器令牌无效' });
+      return;
+    }
+    next();
+  };
+
+  app.use('/api/verifier', requireVerifier);
+
+  app.get('/api/verifier/pending', (_req, res) => {
+    res.json(getVerifierPending(db));
+  });
+
+  app.get('/api/verifier/weight-logs/:id/photo', (req, res) => {
+    sendWeightPhoto(res, String(req.params.id));
+  });
+
+  app.post('/api/verifier/milestones/:id/approve', (req, res) => {
+    const body = milestoneApproveSchema.parse(req.body ?? {});
+    res.json(
+      approveMilestone(db, String(req.params.id), body, now(), authRequired, verifierEnabled),
+    );
+  });
+
+  app.post('/api/verifier/milestones/:id/reject', (req, res) => {
+    const body = rejectSchema.parse(req.body ?? {});
+    res.json(
+      rejectMilestone(db, String(req.params.id), body, now(), authRequired, verifierEnabled),
+    );
+  });
+
+  app.post('/api/verifier/weight-logs/:id/approve', (req, res) => {
+    const body = weightApproveSchema.parse(req.body ?? {});
+    res.json(
+      approveWeightLog(db, String(req.params.id), body, now(), authRequired, verifierEnabled),
+    );
+  });
+
+  app.post('/api/verifier/weight-logs/:id/reject', (req, res) => {
+    const body = rejectSchema.parse(req.body ?? {});
+    res.json(
+      rejectWeightLog(db, String(req.params.id), body, now(), authRequired, verifierEnabled),
+    );
+  });
+
+  app.post('/api/verifier/focus-tasks/:id/approve', (req, res) => {
+    const body = focusTaskApproveSchema.parse(req.body ?? {});
+    res.json(
+      approveFocusTask(db, String(req.params.id), body, now(), authRequired, verifierEnabled),
+    );
+  });
+
+  app.post('/api/verifier/focus-tasks/:id/reject', (req, res) => {
+    const body = rejectSchema.parse(req.body ?? {});
+    res.json(
+      rejectFocusTask(db, String(req.params.id), body, now(), authRequired, verifierEnabled),
+    );
+  });
+
+  app.post('/api/verifier/revenue', (req, res) => {
+    const body = revenueSchema.parse(req.body ?? {});
+    res.json(recordRevenue(db, body, now(), authRequired, verifierEnabled));
+  });
+
+  app.post('/api/verifier/sync-projects', (req, res) => {
+    const body = syncProjectsSchema.parse(req.body ?? {});
+    res.json(syncProjects(db, body, now(), authRequired, verifierEnabled));
+  });
+
+  app.post('/api/verifier/wishes', (req, res) => {
+    const body = verifierWishSchema.parse(req.body ?? {});
+    res.json(createVerifierWish(db, body, now(), authRequired, verifierEnabled));
+  });
+
+  app.post('/api/verifier/audit/untracked-spend', (req, res) => {
+    const body = untrackedSpendSchema.parse(req.body ?? {});
+    res.json(auditUntrackedSpend(db, body, now(), authRequired, verifierEnabled));
+  });
+
+  app.post('/api/verifier/escrow/release', (req, res) => {
+    res.json(releaseMatureEscrow(db, now(), authRequired, verifierEnabled));
+  });
+
   app.use('/api', requireAuth);
 
   app.get('/api/bootstrap', (_req, res) => {
-    res.json(getBootstrap(db, authRequired, now()));
+    res.json(getBootstrap(db, authRequired, now(), verifierEnabled));
   });
 
   app.get('/api/export', (_req, res) => {
-    res.json(exportData(db, now()));
+    res.json(exportData(db, now(), verifierEnabled));
+  });
+
+  app.get('/api/weight-logs/:id/photo', (req, res) => {
+    sendWeightPhoto(res, String(req.params.id));
   });
 
   app.post('/api/actions', (req, res) => {
     const body = createActionSchema.parse(req.body ?? {});
-    res.json(createAction(db, body, now(), authRequired));
+    res.json(createAction(db, body, now(), authRequired, verifierEnabled));
   });
 
   app.patch('/api/actions/:id', (req, res) => {
     const body = updateActionSchema.parse(req.body ?? {});
-    res.json(updateAction(db, String(req.params.id), body, now(), authRequired));
+    res.json(updateAction(db, String(req.params.id), body, now(), authRequired, verifierEnabled));
   });
 
   app.delete('/api/actions/:id', (req, res) => {
-    res.json(archiveAction(db, String(req.params.id), now(), authRequired));
+    res.json(archiveAction(db, String(req.params.id), now(), authRequired, verifierEnabled));
   });
 
   app.post('/api/actions/:id/checkin', (req, res) => {
     const body = checkinSchema.parse(req.body ?? {});
-    res.json(recordCheckin(db, String(req.params.id), body.date, body.note, now(), authRequired));
+    res.json(
+      recordCheckin(db, String(req.params.id), body.date, body.note, now(), authRequired, verifierEnabled),
+    );
   });
 
   app.delete('/api/checkins/:id', (req, res) => {
-    res.json(undoCheckin(db, String(req.params.id), now(), authRequired));
+    res.json(undoCheckin(db, String(req.params.id), now(), authRequired, verifierEnabled));
   });
 
   app.post('/api/goals/:id/weight', (req, res) => {
     const body = weightLogSchema.parse(req.body ?? {});
-    res.json(logWeight(db, String(req.params.id), body.weightKg, body.date, body.note, now(), authRequired));
+    res.json(
+      logWeight(
+        db,
+        String(req.params.id),
+        body.weightKg,
+        body.date,
+        body.note,
+        now(),
+        authRequired,
+        verifierEnabled,
+        body.photoBase64,
+      ),
+    );
   });
 
   app.post('/api/goals', (req, res) => {
     const body = createGoalSchema.parse(req.body ?? {});
-    res.json(createGoal(db, body, now(), authRequired));
+    res.json(createGoal(db, body, now(), authRequired, verifierEnabled));
   });
 
   app.patch('/api/goals/:id', (req, res) => {
     const body = updateGoalSchema.parse(req.body ?? {});
-    res.json(updateGoal(db, String(req.params.id), body, now(), authRequired));
+    res.json(updateGoal(db, String(req.params.id), body, now(), authRequired, verifierEnabled));
   });
 
   app.delete('/api/goals/:id', (req, res) => {
-    res.json(archiveGoal(db, String(req.params.id), now(), authRequired));
+    res.json(archiveGoal(db, String(req.params.id), now(), authRequired, verifierEnabled));
   });
 
   app.post('/api/goals/:id/milestones', (req, res) => {
     const body = milestoneInputSchema.parse(req.body ?? {});
-    res.json(createMilestone(db, String(req.params.id), body, now(), authRequired));
+    res.json(createMilestone(db, String(req.params.id), body, now(), authRequired, verifierEnabled));
   });
 
   app.patch('/api/milestones/:id', (req, res) => {
     const body = milestoneUpdateSchema.parse(req.body ?? {});
-    res.json(updateMilestone(db, String(req.params.id), body, now(), authRequired));
+    res.json(updateMilestone(db, String(req.params.id), body, now(), authRequired, verifierEnabled));
   });
 
   app.delete('/api/milestones/:id', (req, res) => {
-    res.json(deleteMilestone(db, String(req.params.id), now(), authRequired));
+    res.json(deleteMilestone(db, String(req.params.id), now(), authRequired, verifierEnabled));
   });
 
   app.post('/api/milestones/:id/complete', (req, res) => {
-    res.json(completeMilestone(db, String(req.params.id), now(), authRequired));
+    res.json(completeMilestone(db, String(req.params.id), now(), authRequired, verifierEnabled));
+  });
+
+  app.post('/api/milestones/:id/submit', (req, res) => {
+    const body = submitSchema.parse(req.body ?? {});
+    res.json(submitMilestone(db, String(req.params.id), body, now(), authRequired, verifierEnabled));
+  });
+
+  app.post('/api/focus-tasks/:id/submit', (req, res) => {
+    const body = submitSchema.parse(req.body ?? {});
+    res.json(submitFocusTask(db, String(req.params.id), body, now(), authRequired, verifierEnabled));
   });
 
   app.post('/api/buckets/transfer', (req, res) => {
     const body = transferSchema.parse(req.body ?? {});
-    res.json(transferBucket(db, body.fromBucketId, body.toBucketId, body.amount, now(), authRequired));
+    res.json(
+      transferBucket(
+        db,
+        body.fromBucketId,
+        body.toBucketId,
+        body.amount,
+        now(),
+        authRequired,
+        verifierEnabled,
+      ),
+    );
   });
 
   app.post('/api/buckets', (req, res) => {
     const body = createBucketSchema.parse(req.body ?? {});
-    res.json(createBucket(db, body, now(), authRequired));
+    res.json(createBucket(db, body, now(), authRequired, verifierEnabled));
   });
 
   app.patch('/api/buckets/:id', (req, res) => {
     const body = updateBucketSchema.parse(req.body ?? {});
-    res.json(updateBucket(db, String(req.params.id), body, now(), authRequired));
+    res.json(updateBucket(db, String(req.params.id), body, now(), authRequired, verifierEnabled));
   });
 
   app.post('/api/wishes', (req, res) => {
     const body = createWishSchema.parse(req.body ?? {});
-    res.json(createWish(db, body, now(), authRequired));
+    res.json(createWish(db, body, now(), authRequired, verifierEnabled));
   });
 
   app.patch('/api/wishes/:id', (req, res) => {
     const body = updateWishSchema.parse(req.body ?? {});
-    res.json(updateWish(db, String(req.params.id), body, now(), authRequired));
+    res.json(updateWish(db, String(req.params.id), body, now(), authRequired, verifierEnabled));
   });
 
   app.post('/api/wishes/:id/redeem', (req, res) => {
-    res.json(redeemWish(db, String(req.params.id), now(), authRequired));
+    res.json(redeemWish(db, String(req.params.id), now(), authRequired, verifierEnabled));
   });
 
   app.post('/api/wishes/:id/resist', (req, res) => {
-    res.json(resistWish(db, String(req.params.id), now(), authRequired));
+    res.json(resistWish(db, String(req.params.id), now(), authRequired, verifierEnabled));
   });
 
   app.delete('/api/wishes/:id', (req, res) => {
-    res.json(deleteWish(db, String(req.params.id), now(), authRequired));
+    res.json(deleteWish(db, String(req.params.id), now(), authRequired, verifierEnabled));
   });
 
   app.use('/api', (_req, res) => {

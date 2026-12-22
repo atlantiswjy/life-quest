@@ -1,12 +1,14 @@
-import { Check, Plus, Scale, ShieldCheck, Zap } from "lucide-react";
-import { useMemo, useState, type FormEvent } from "react";
-import type { ActionItem, Goal } from "../../shared/types";
+import { Camera, Check, ChevronDown, ChevronUp, Clock, Plus, Radar, Scale, ShieldCheck, Zap } from "lucide-react";
+import { useMemo, useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import type { ActionItem, FocusTask, Goal, RadarHealth, RadarProject } from "../../shared/types";
 import { rest } from "../api";
 import { useApp, useNow } from "../store";
 import {
   bucketById,
   bucketColorClass,
   cn,
+  compressImageFile,
+  formatShortDateTime,
   formatWeight,
   parseDateKey,
   parseWeight,
@@ -17,6 +19,12 @@ import {
 import { ActionFormModal } from "./ActionFormModal";
 import { BucketBadge } from "./BucketBadge";
 import { TransferModal } from "./TransferModal";
+
+const RADAR_GROUPS: Array<{ health: RadarHealth; label: string; dot: string }> = [
+  { health: "fresh", label: "活跃", dot: "bg-emerald-500" },
+  { health: "attention", label: "待关注", dot: "bg-amber-500" },
+  { health: "quiet", label: "静默", dot: "bg-stone-400 dark:bg-slate-500" },
+];
 
 export function TodayTab() {
   const { data, setBootstrap, toast, toastMany, notifyError } = useApp();
@@ -43,6 +51,20 @@ export function TodayTab() {
   const todayCheckins = recentCheckins.filter((checkin) => checkin.checkinDate === data.today);
   const weightGoal = goals.find((goal) => goal.category === "weight" && goal.status === "active");
   const { weeklyBonus } = stats;
+  const monthlyBudget = stats.monthlyBudget;
+  const freezeActive = stats.redemptionFreezeUntil ? Date.parse(stats.redemptionFreezeUntil) > now : false;
+  const focusTasks = useMemo(
+    () =>
+      data.focusTasks
+        .filter((task) => task.status === "active" || task.status === "pending_review")
+        .sort((a, b) => {
+          if (a.status !== b.status) return a.status === "active" ? -1 : 1;
+          if (a.isUrgent !== b.isUrgent) return a.isUrgent ? -1 : 1;
+          return b.priorityScore - a.priorityScore;
+        })
+        .slice(0, 3),
+    [data.focusTasks],
+  );
 
   const groups = useMemo(() => {
     const byGoal = new Map<string, { goal: Goal | null; items: ActionItem[] }>();
@@ -140,6 +162,35 @@ export function TodayTab() {
               已忍住省下 {yuan(stats.totalResistedAmount)}
             </p>
           )}
+          {monthlyBudget && (
+            <div className="mt-3 rounded-2xl bg-white/15 px-3 py-2.5 backdrop-blur">
+              <div className="flex items-center justify-between gap-2 text-xs font-semibold">
+                <span className="text-white/85">本月基础额度</span>
+                <span className="tnum font-bold text-white">
+                  {yuan(monthlyBudget.baseEarned)} / {yuan(monthlyBudget.baseBudgetCap)}
+                </span>
+              </div>
+              <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-white/25">
+                <div
+                  className="h-full rounded-full bg-white transition-all"
+                  style={{
+                    width: `${Math.min(100, Math.round((monthlyBudget.baseEarned / Math.max(1, monthlyBudget.baseBudgetCap)) * 100))}%`,
+                  }}
+                />
+              </div>
+              {(monthlyBudget.revenueEarned > 0 || stats.escrowBalance > 0 || monthlyBudget.overflowCredit > 0) && (
+                <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-semibold text-white/85">
+                  {monthlyBudget.revenueEarned > 0 && <span className="tnum">营收抽成 +{yuan(monthlyBudget.revenueEarned)}</span>}
+                  {stats.escrowBalance > 0 && <span className="tnum">托管待解冻 {yuan(stats.escrowBalance)}</span>}
+                  {monthlyBudget.overflowCredit > 0 && (
+                    <span className="tnum">
+                      超额效率积攒 {yuan(monthlyBudget.overflowCredit)}/{yuan(monthlyBudget.overflowShardStep)} → +1 碎片
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
           <div className="-mx-1 mt-4 flex gap-2 overflow-x-auto px-1 pb-1 no-scrollbar">
             {activeBuckets.map((bucket) => (
               <div key={bucket.id} className="flex min-w-[150px] shrink-0 items-center justify-between gap-2 rounded-2xl bg-white/95 px-3 py-2.5 text-stone-900 shadow-sm dark:bg-slate-900/80 dark:text-white">
@@ -162,6 +213,15 @@ export function TodayTab() {
           {transferTarget !== null && <TransferModal targetId={transferTarget} onClose={() => setTransferTarget(null)} />}
         </div>
       </section>
+
+      {freezeActive && stats.redemptionFreezeUntil && (
+        <p className="flex items-center gap-2 rounded-2xl bg-amber-50 px-4 py-3 text-xs font-semibold text-amber-700 dark:bg-amber-400/10 dark:text-amber-300">
+          <Clock size={14} aria-hidden />
+          账目核对冷静中，至 {formatShortDateTime(stats.redemptionFreezeUntil)} 恢复兑换
+        </p>
+      )}
+
+      {focusTasks.length > 0 && <FocusTaskList tasks={focusTasks} />}
 
       {weightGoal && (
         <WeightQuickLog goal={weightGoal} />
@@ -297,8 +357,177 @@ export function TodayTab() {
         </div>
       </section>
 
+      <ProjectRadar projects={data.radarProjects} />
+
       {actionModal && <ActionFormModal action={actionModal.action} onClose={() => setActionModal(null)} />}
     </div>
+  );
+}
+
+function FocusTaskList({ tasks }: { tasks: FocusTask[] }) {
+  const { setBootstrap, toast, notifyError } = useApp();
+  const [openId, setOpenId] = useState<string | null>(null);
+  const [note, setNote] = useState("");
+  const [evidenceUrl, setEvidenceUrl] = useState("");
+  const [busyId, setBusyId] = useState<string | null>(null);
+
+  const submit = async (task: FocusTask) => {
+    if (busyId) return;
+    setBusyId(task.id);
+    try {
+      const result = await rest.submitFocusTask(task.id, {
+        note: note.trim() || undefined,
+        evidenceUrl: evidenceUrl.trim() || undefined,
+      });
+      setBootstrap(result.bootstrap);
+      setOpenId(null);
+      setNote("");
+      setEvidenceUrl("");
+      toast({ kind: "info", title: "已提交验收", detail: task.title });
+    } catch (error) {
+      notifyError(error);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  return (
+    <section className="space-y-2">
+      <header className="flex items-center justify-between px-1">
+        <h2 className="text-base font-bold">今日重点推进</h2>
+        <span className="text-xs text-stone-400 dark:text-slate-500">TOP {tasks.length}</span>
+      </header>
+      {tasks.map((task) => {
+        const pending = task.status === "pending_review";
+        const open = openId === task.id;
+        return (
+          <div key={task.id} className="card px-4 py-3.5">
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-[15px] font-semibold">{task.title}</p>
+                <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                  {task.isUrgent && <span className="chip bg-rose-50 text-rose-600 dark:bg-rose-500/15 dark:text-rose-300">急单</span>}
+                  {task.dueAt && (
+                    <span className="chip bg-stone-100 text-stone-500 dark:bg-slate-700/70 dark:text-slate-300">
+                      截止 {formatShortDateTime(task.dueAt)}
+                    </span>
+                  )}
+                  {task.projectTitle && (
+                    <span className="chip bg-stone-100 text-stone-500 dark:bg-slate-700/70 dark:text-slate-300">{task.projectTitle}</span>
+                  )}
+                  {task.starterBonusAmount > 0 && (
+                    <span className="chip bg-amber-50 text-amber-700 dark:bg-amber-400/15 dark:text-amber-300">
+                      15分钟启动 +{yuan(task.starterBonusAmount)}
+                    </span>
+                  )}
+                  {task.baseRewardAmount > 0 && (
+                    <span className="chip bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300">
+                      +{yuan(task.baseRewardAmount)}
+                    </span>
+                  )}
+                  {task.rewardShards > 0 && (
+                    <span className="chip bg-violet-100 text-violet-700 dark:bg-violet-500/20 dark:text-violet-300">
+                      +{task.rewardShards} 碎片
+                    </span>
+                  )}
+                </div>
+                {task.reason && <p className="mt-1.5 text-xs text-stone-400 dark:text-slate-500">{task.reason}</p>}
+              </div>
+              {pending ? (
+                <span className="chip shrink-0 bg-amber-50 text-amber-700 dark:bg-amber-400/15 dark:text-amber-300">待验收</span>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOpenId(open ? null : task.id);
+                    setNote("");
+                    setEvidenceUrl("");
+                  }}
+                  className="press shrink-0 rounded-xl bg-emerald-500 px-2.5 py-1.5 text-xs font-bold text-white hover:bg-emerald-600 dark:bg-emerald-400 dark:text-emerald-950"
+                >
+                  提交验收
+                </button>
+              )}
+            </div>
+            {open && (
+              <div className="mt-3 space-y-2 border-t border-stone-100 pt-3 dark:border-slate-700/60">
+                <input
+                  value={note}
+                  onChange={(event) => setNote(event.target.value)}
+                  placeholder="简述完成情况（可选）"
+                  className="input py-2 text-sm"
+                  aria-label="验收说明"
+                />
+                <input
+                  value={evidenceUrl}
+                  onChange={(event) => setEvidenceUrl(event.target.value)}
+                  placeholder="成果链接（可选）"
+                  className="input py-2 text-sm"
+                  aria-label="成果链接"
+                />
+                <div className="flex gap-2">
+                  <button type="button" className="btn-soft flex-1" onClick={() => setOpenId(null)} disabled={busyId === task.id}>
+                    收起
+                  </button>
+                  <button type="button" className="btn-emerald flex-1" onClick={() => submit(task)} disabled={busyId === task.id}>
+                    {busyId === task.id ? "提交中…" : "确认提交"}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </section>
+  );
+}
+
+function ProjectRadar({ projects }: { projects: RadarProject[] }) {
+  const [open, setOpen] = useState(false);
+  if (projects.length === 0) return null;
+  const quietCount = projects.filter((project) => project.health === "quiet").length;
+  return (
+    <section className="pt-1">
+      <button
+        type="button"
+        onClick={() => setOpen((current) => !current)}
+        aria-expanded={open}
+        className="flex w-full items-center justify-between rounded-2xl px-4 py-3 text-sm font-semibold text-stone-500 dark:text-slate-400"
+      >
+        <span className="flex items-center gap-2">
+          <Radar size={16} aria-hidden />
+          项目雷达 · 共 {projects.length} 个项目（{quietCount} 个近期静默）
+        </span>
+        {open ? <ChevronUp size={16} aria-hidden /> : <ChevronDown size={16} aria-hidden />}
+      </button>
+      {open && (
+        <div className="mt-1 space-y-3">
+          {RADAR_GROUPS.map((group) => {
+            const items = projects.filter((project) => project.health === group.health);
+            if (items.length === 0) return null;
+            return (
+              <div key={group.health} className="card px-4 py-3">
+                <p className="flex items-center gap-2 text-xs font-bold text-stone-500 dark:text-slate-400">
+                  <span className={`size-2 rounded-full ${group.dot}`} />
+                  {group.label} · {items.length}
+                </p>
+                <ul className="mt-2 space-y-2">
+                  {items.map((project) => (
+                    <li key={project.id} className="border-t border-stone-100 pt-2 first:border-t-0 first:pt-0 dark:border-slate-700/60">
+                      <p className="truncate text-sm font-semibold">{project.title}</p>
+                      <p className="tnum mt-0.5 text-xs text-stone-400 dark:text-slate-500">
+                        {project.daysSinceActivity} 天未动
+                        {project.nextAction ? ` · 下一步：${project.nextAction}` : ""}
+                      </p>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </section>
   );
 }
 
@@ -306,10 +535,30 @@ function WeightQuickLog({ goal }: { goal: Goal }) {
   const { data, setBootstrap, toast, toastMany, notifyError } = useApp();
   const [value, setValue] = useState("");
   const [busy, setBusy] = useState(false);
+  const [photo, setPhoto] = useState<string | null>(null);
+  const [photoBusy, setPhotoBusy] = useState(false);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const verifierEnabled = data.verifierEnabled;
   const stabilization = goal.stabilization;
   const remaining = stabilization ? Math.max(0, stabilization.requiredDays - stabilization.consecutiveQualifyingDays) : 0;
   const latestLog = [...data.weightLogs].filter((log) => log.goalId === goal.id).sort((a, b) => b.logDate.localeCompare(a.logDate))[0];
   const loggedToday = latestLog?.logDate === data.today;
+  const todayPending = loggedToday && latestLog?.verificationStatus === "pending";
+
+  const onPickPhoto = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    setPhotoBusy(true);
+    try {
+      setPhoto(await compressImageFile(file));
+    } catch (error) {
+      notifyError(error, "照片处理失败，请重试");
+    } finally {
+      setPhotoBusy(false);
+    }
+  };
+
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     const parsed = parseWeight(value);
@@ -317,12 +566,26 @@ function WeightQuickLog({ goal }: { goal: Goal }) {
       toast({ kind: "info", title: "请输入 25–300 之间的体重" });
       return;
     }
+    if (verifierEnabled && !photo) {
+      toast({ kind: "info", title: "请先拍体重秤照片" });
+      return;
+    }
     setBusy(true);
     try {
-      const result = await rest.logWeight(goal.id, { weightKg: parsed });
+      const result = await rest.logWeight(goal.id, {
+        weightKg: parsed,
+        date: data.today || undefined,
+        note: undefined,
+        photoBase64: photo ?? undefined,
+      });
       setBootstrap(result.bootstrap);
       setValue("");
-      toast({ kind: "reward", title: "体重已记录", detail: `${parsed.toFixed(1)}kg` });
+      setPhoto(null);
+      toast({
+        kind: "reward",
+        title: verifierEnabled ? "已提交，待核验" : "体重已记录",
+        detail: `${parsed.toFixed(1)}kg`,
+      });
       toastMany(
         result.unlockedMilestones.map((milestone) => ({
           kind: "milestone" as const,
@@ -336,6 +599,7 @@ function WeightQuickLog({ goal }: { goal: Goal }) {
       setBusy(false);
     }
   };
+  const canSubmit = !busy && !photoBusy && (!verifierEnabled || Boolean(photo));
   return (
     <form onSubmit={submit} className="card px-4 py-4">
       <div className="flex items-center justify-between gap-3">
@@ -350,7 +614,18 @@ function WeightQuickLog({ goal }: { goal: Goal }) {
             </p>
           </div>
         </div>
-        {loggedToday && <span className="chip bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300">今日已称</span>}
+        {loggedToday && (
+          <span
+            className={cn(
+              "chip",
+              todayPending
+                ? "bg-amber-50 text-amber-700 dark:bg-amber-400/15 dark:text-amber-300"
+                : "bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300",
+            )}
+          >
+            {todayPending ? "已提交，待核验" : "今日已称"}
+          </span>
+        )}
       </div>
       {stabilization?.nextMilestoneId && (
         <div className="mt-3">
@@ -391,9 +666,36 @@ function WeightQuickLog({ goal }: { goal: Goal }) {
           className="input min-w-0 flex-1"
           aria-label="今日体重（kg）"
         />
-        <button type="submit" className="btn-emerald shrink-0" disabled={busy}>
+        <button type="submit" className="btn-emerald shrink-0" disabled={!canSubmit}>
           记录
         </button>
+      </div>
+      <input
+        ref={fileInput}
+        type="file"
+        accept="image/*"
+        capture="environment"
+        onChange={onPickPhoto}
+        className="hidden"
+      />
+      <div className="mt-2 flex items-center gap-2">
+        <button
+          type="button"
+          onClick={() => fileInput.current?.click()}
+          disabled={photoBusy}
+          className={cn(
+            "press flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-semibold",
+            verifierEnabled && !photo
+              ? "bg-amber-50 text-amber-700 dark:bg-amber-400/15 dark:text-amber-300"
+              : "bg-stone-100 text-stone-600 dark:bg-slate-700/70 dark:text-slate-300",
+          )}
+        >
+          <Camera size={14} aria-hidden />
+          {photoBusy ? "处理中…" : verifierEnabled ? "拍体重秤照片（必填）" : "拍体重秤照片（可选）"}
+        </button>
+        {photo && (
+          <img src={photo} alt="体重秤照片预览" className="size-11 rounded-xl object-cover ring-1 ring-stone-200 dark:ring-slate-600" />
+        )}
       </div>
     </form>
   );

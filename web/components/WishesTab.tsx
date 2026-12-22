@@ -51,6 +51,15 @@ export function WishesTab() {
   };
 
   const pendingReady = lists.pending.filter((wish) => new Date(wish.coolingUntil).getTime() <= now).length;
+  const freezeUntil = data.stats.redemptionFreezeUntil;
+  const freezeLeft = freezeUntil ? Date.parse(freezeUntil) - now : 0;
+  const frozen = freezeLeft > 0;
+  const escrow = data.unreleasedEscrow ?? [];
+  const escrowTotal = escrow.reduce((sum, item) => sum + item.amount, 0);
+  const earliestRelease = escrow
+    .map((item) => Date.parse(item.releaseAt))
+    .filter((value) => Number.isFinite(value))
+    .sort((a, b) => a - b)[0];
 
   return (
     <div className="space-y-4">
@@ -71,6 +80,13 @@ export function WishesTab() {
           { value: "resisted", label: "已忍住", count: lists.resisted.length },
         ]}
       />
+
+      {escrow.length > 0 && (
+        <p className="tnum px-1 text-xs font-semibold text-stone-500 dark:text-slate-400">
+          托管中 {yuan(escrowTotal)} · 48h 后自动到账
+          {earliestRelease ? `（最早 ${formatDateTimeLabel(new Date(earliestRelease).toISOString())}）` : ""}
+        </p>
+      )}
 
       {filter === "resisted" && lists.resisted.length > 0 && (
         <section className="card flex items-center justify-between bg-emerald-500 px-4 py-4 text-white dark:bg-emerald-600">
@@ -119,6 +135,8 @@ export function WishesTab() {
             wish={wish}
             now={now}
             variant={filter}
+            frozen={frozen}
+            freezeLeft={freezeLeft}
             onPanel={setPanel}
           />
         ))}
@@ -198,11 +216,15 @@ function WishCard({
   wish,
   now,
   variant,
+  frozen,
+  freezeLeft,
   onPanel,
 }: {
   wish: WishItem;
   now: number;
   variant: Filter;
+  frozen?: boolean;
+  freezeLeft?: number;
   onPanel: (panel: Panel) => void;
 }) {
   const { data } = useApp();
@@ -212,6 +234,7 @@ function WishCard({
   const bucketShortfall = Math.max(0, wish.price - (bucket?.balance ?? 0));
   const shardShortfall = Math.max(0, wish.shardsRequired - data.stats.shardsBalance);
   const affordable = bucketShortfall === 0 && shardShortfall === 0;
+  const canRedeem = affordable && !frozen;
   const imageValid = /^https?:\/\//i.test(wish.imageUrl);
   const dimmed = variant !== "pending";
 
@@ -292,10 +315,14 @@ function WishCard({
               <button
                 type="button"
                 onClick={() => onPanel({ kind: "redeem", wish })}
-                disabled={!affordable}
-                className={cn("flex-1", affordable ? "btn-emerald animate-glow-pulse" : "btn-soft")}
+                disabled={!canRedeem}
+                className={cn("flex-1", canRedeem ? "btn-emerald animate-glow-pulse" : "btn-soft")}
               >
-                {affordable ? "名正言顺兑换" : "尚未达标"}
+                {frozen
+                  ? `核对冷静中 · 还剩 ${Math.max(1, Math.ceil((freezeLeft ?? 0) / 3600000))} 小时`
+                  : affordable
+                    ? "名正言顺兑换"
+                    : "尚未达标"}
               </button>
             </div>
           </>

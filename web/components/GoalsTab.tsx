@@ -1,6 +1,6 @@
-import { Archive, ArchiveRestore, Check, ChevronDown, ChevronUp, Crown, Lock, Pencil, Plus, Target, Trash2, Trophy } from "lucide-react";
+import { Archive, ArchiveRestore, Camera, Check, ChevronDown, ChevronUp, Crown, Lock, Pencil, Plus, Target, Trash2, Trophy } from "lucide-react";
 import { useState } from "react";
-import type { Goal, Milestone } from "../../shared/types";
+import type { Goal, Milestone, WeightLog } from "../../shared/types";
 import { api, rest } from "../api";
 import { useApp } from "../store";
 import { bucketById, bucketColorClass, cn, formatWeight, sortByOrder, yuan } from "../utils";
@@ -8,6 +8,7 @@ import { ConfirmDialog } from "./ConfirmDialog";
 import { EmptyState } from "./EmptyState";
 import { GoalFormModal } from "./GoalFormModal";
 import { MilestoneFormModal } from "./MilestoneFormModal";
+import { Modal } from "./Modal";
 import { WeightTrendChart } from "./WeightTrendChart";
 
 type Panel =
@@ -16,7 +17,15 @@ type Panel =
   | { kind: "archive"; goal: Goal }
   | { kind: "deleteMilestone"; milestone: Milestone }
   | { kind: "claim"; milestone: Milestone }
-  | { kind: "restore"; goal: Goal };
+  | { kind: "restore"; goal: Goal }
+  | { kind: "submit"; milestone: Milestone }
+  | { kind: "photo"; log: WeightLog };
+
+const VERIFICATION_BADGES: Record<WeightLog["verificationStatus"], { label: string; className: string }> = {
+  verified: { label: "已核验", className: "bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300" },
+  pending: { label: "待核验", className: "bg-amber-50 text-amber-700 dark:bg-amber-400/15 dark:text-amber-300" },
+  rejected: { label: "已驳回", className: "bg-rose-50 text-rose-600 dark:bg-rose-500/15 dark:text-rose-300" },
+};
 
 export function GoalsTab() {
   const { data, setBootstrap, toast, notifyError } = useApp();
@@ -188,7 +197,69 @@ export function GoalsTab() {
           onClose={() => setPanel(null)}
         />
       )}
+      {panel?.kind === "submit" && (
+        <MilestoneSubmitModal milestone={panel.milestone} onClose={() => setPanel(null)} />
+      )}
+      {panel?.kind === "photo" && (
+        <Modal title="体重秤照片" onClose={() => setPanel(null)}>
+          <img
+            src={rest.weightLogPhotoUrl(panel.log.id)}
+            alt="体重秤照片"
+            className="max-h-[60dvh] w-full rounded-2xl object-contain"
+          />
+        </Modal>
+      )}
     </div>
+  );
+}
+
+function MilestoneSubmitModal({ milestone, onClose }: { milestone: Milestone; onClose: () => void }) {
+  const { setBootstrap, toast, notifyError } = useApp();
+  const [note, setNote] = useState(milestone.submissionNote ?? "");
+  const [evidenceUrl, setEvidenceUrl] = useState(milestone.evidenceUrl ?? "");
+  const [busy, setBusy] = useState(false);
+
+  const submit = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const result = await rest.submitMilestone(milestone.id, {
+        note: note.trim() || undefined,
+        evidenceUrl: evidenceUrl.trim() || undefined,
+      });
+      setBootstrap(result.bootstrap);
+      toast({ kind: "info", title: "已提交验收", detail: milestone.title });
+      onClose();
+    } catch (error) {
+      notifyError(error);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal title="提交验收" onClose={onClose}>
+      <div className="space-y-3">
+        <p className="text-sm text-stone-500 dark:text-slate-400">「{milestone.title}」完成后提交给裁判验收。</p>
+        <input
+          value={note}
+          onChange={(event) => setNote(event.target.value)}
+          placeholder="简述完成情况（可选）"
+          className="input"
+          aria-label="验收说明"
+        />
+        <input
+          value={evidenceUrl}
+          onChange={(event) => setEvidenceUrl(event.target.value)}
+          placeholder="成果链接（可选）"
+          className="input"
+          aria-label="成果链接"
+        />
+        <button type="button" className="btn-emerald w-full" onClick={submit} disabled={busy}>
+          {busy ? "提交中…" : "确认提交"}
+        </button>
+      </div>
+    </Modal>
   );
 }
 
@@ -244,6 +315,7 @@ function GoalCard({ goal, onPanel }: { goal: Goal; onPanel: (panel: Panel) => vo
       {isWeight && (
         <div className="px-4 pt-3">
           <WeightTrendChart goal={goal} logs={logs} />
+          {logs.length > 0 && <WeightLogList logs={logs} onPanel={onPanel} />}
           <div className="mt-3 flex items-center justify-between text-xs">
             <span className="font-semibold text-stone-500 dark:text-slate-400">阶段关卡</span>
             {nextMilestone && (
@@ -302,6 +374,37 @@ function GoalCard({ goal, onPanel }: { goal: Goal; onPanel: (panel: Panel) => vo
   );
 }
 
+function WeightLogList({ logs, onPanel }: { logs: WeightLog[]; onPanel: (panel: Panel) => void }) {
+  const recent = [...logs].sort((a, b) => b.logDate.localeCompare(a.logDate)).slice(0, 5);
+  return (
+    <ul className="mt-3 space-y-1">
+      {recent.map((log) => {
+        const badge = VERIFICATION_BADGES[log.verificationStatus] ?? VERIFICATION_BADGES.pending;
+        return (
+          <li key={log.id} className="flex items-center gap-2 rounded-xl bg-stone-100/70 px-2.5 py-1.5 text-xs dark:bg-slate-800/60">
+            <span className="tnum font-semibold">{log.logDate.slice(5)}</span>
+            <span className="tnum font-bold">{formatWeight(log.weightKg)}</span>
+            <span className={cn("chip", badge.className)}>{badge.label}</span>
+            {log.verificationStatus === "rejected" && log.reviewNote && (
+              <span className="min-w-0 flex-1 truncate text-stone-500 dark:text-slate-400">需补充：{log.reviewNote}</span>
+            )}
+            {log.hasPhoto && (
+              <button
+                type="button"
+                onClick={() => onPanel({ kind: "photo", log })}
+                className="ml-auto grid size-7 shrink-0 place-items-center rounded-lg bg-white text-stone-500 dark:bg-slate-700 dark:text-slate-300"
+                aria-label="查看体重秤照片"
+              >
+                <Camera size={14} aria-hidden />
+              </button>
+            )}
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
 function MilestoneRow({
   milestone,
   goal,
@@ -314,6 +417,7 @@ function MilestoneRow({
   const { data } = useApp();
   const bucket = bucketById(data.buckets, milestone.rewardBucketId);
   const isWeight = goal.category === "weight";
+  const verifierEnabled = data.verifierEnabled;
   const isNext = isWeight && goal.stabilization?.nextMilestoneId === milestone.id;
   const stabilizing = isNext && goal.stabilization ? goal.stabilization.consecutiveQualifyingDays : 0;
   const required = goal.stabilization?.requiredDays ?? goal.stabilizeDaysRequired;
@@ -364,6 +468,14 @@ function MilestoneRow({
             稳住中 · 已连续 {stabilizing}/{required} 天
           </p>
         )}
+        {!isWeight && milestone.reviewStatus === "pending_review" && (
+          <p className="mt-1 text-xs font-semibold text-amber-700 dark:text-amber-300">等待裁判验收</p>
+        )}
+        {!isWeight && milestone.reviewStatus === "rejected" && (
+          <p className="mt-1 text-xs font-semibold text-rose-600 dark:text-rose-300">
+            需补充：{milestone.reviewNote || "请补充说明后重新提交"}
+          </p>
+        )}
       </div>
       {milestone.completed ? (
         <Trophy size={18} className="shrink-0 text-emerald-500" aria-hidden />
@@ -377,13 +489,27 @@ function MilestoneRow({
           <button type="button" className="btn-ghost size-8 rounded-full px-0" onClick={() => onPanel({ kind: "deleteMilestone", milestone })} aria-label="删除里程碑">
             <Trash2 size={14} aria-hidden />
           </button>
-          <button
-            type="button"
-            onClick={() => onPanel({ kind: "claim", milestone })}
-            className="press shrink-0 rounded-xl bg-emerald-500 px-2.5 py-1.5 text-xs font-bold text-white hover:bg-emerald-600 disabled:opacity-40 dark:bg-emerald-400 dark:text-emerald-950"
-          >
-            通关领取
-          </button>
+          {verifierEnabled ? (
+            milestone.reviewStatus === "pending_review" ? (
+              <span className="chip shrink-0 bg-amber-50 text-amber-700 dark:bg-amber-400/15 dark:text-amber-300">待验收</span>
+            ) : (
+              <button
+                type="button"
+                onClick={() => onPanel({ kind: "submit", milestone })}
+                className="press shrink-0 rounded-xl bg-emerald-500 px-2.5 py-1.5 text-xs font-bold text-white hover:bg-emerald-600 disabled:opacity-40 dark:bg-emerald-400 dark:text-emerald-950"
+              >
+                {milestone.reviewStatus === "rejected" ? "重新提交" : "提交验收"}
+              </button>
+            )
+          ) : (
+            <button
+              type="button"
+              onClick={() => onPanel({ kind: "claim", milestone })}
+              className="press shrink-0 rounded-xl bg-emerald-500 px-2.5 py-1.5 text-xs font-bold text-white hover:bg-emerald-600 disabled:opacity-40 dark:bg-emerald-400 dark:text-emerald-950"
+            >
+              通关领取
+            </button>
+          )}
         </div>
       )}
     </li>

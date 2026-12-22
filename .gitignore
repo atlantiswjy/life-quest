@@ -10,6 +10,7 @@ data/
 .env
 .env.*
 !.env.example
+.local/
 profile*.json
 *.log
 .DS_Store

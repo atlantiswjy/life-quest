@@ -28,10 +28,15 @@ export interface Session {
 export interface AppData {
   today: string;
   serverTime: string;
+  verifierEnabled: boolean;
   buckets: BootstrapResponse["buckets"];
   goals: BootstrapResponse["goals"];
   weightLogs: BootstrapResponse["weightLogs"];
   actions: BootstrapResponse["actions"];
+  focusTasks: BootstrapResponse["focusTasks"];
+  radarProjects: BootstrapResponse["radarProjects"];
+  unreleasedEscrow: BootstrapResponse["unreleasedEscrow"];
+  untrackedSpends: BootstrapResponse["untrackedSpends"];
   recentCheckins: BootstrapResponse["recentCheckins"];
   recentLedger: BootstrapResponse["recentLedger"];
   wishes: BootstrapResponse["wishes"];
@@ -54,6 +59,7 @@ export interface AppContextValue {
 
 export const emptyStats: GameStats = {
   totalBalance: 0,
+  escrowBalance: 0,
   shardsBalance: 0,
   totalEarned: 0,
   totalRedeemedAmount: 0,
@@ -63,17 +69,31 @@ export const emptyStats: GameStats = {
   currentStreakDays: 0,
   todayEarned: 0,
   todayCheckinCount: 0,
-  weeklyBonus: { weekKey: "", activeDays: 0, requiredDays: 5, bonusAmount: 100, claimed: false },
+  weeklyBonus: { weekKey: "", activeDays: 0, requiredDays: 5, bonusAmount: 50, claimed: false },
+  monthlyBudget: {
+    monthKey: "",
+    baseBudgetCap: 1000,
+    baseEarned: 0,
+    revenueEarned: 0,
+    overflowCredit: 0,
+    overflowShardStep: 150,
+  },
+  redemptionFreezeUntil: null,
   recentActivity: [],
 };
 
 const initialData = (): AppData => ({
   today: "",
   serverTime: "",
+  verifierEnabled: false,
   buckets: [],
   goals: [],
   weightLogs: [],
   actions: [],
+  focusTasks: [],
+  radarProjects: [],
+  unreleasedEscrow: [],
+  untrackedSpends: [],
   recentCheckins: [],
   recentLedger: [],
   wishes: [],
