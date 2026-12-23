@@ -266,9 +266,8 @@ export function TodayTab() {
   const pendingReviewTotal = stats.pendingReviewSummary?.total ?? 0;
 
   return (
-    <div className="space-y-4 lg:space-y-6">
-      <div className="lg:grid lg:grid-cols-12 lg:items-start lg:gap-5">
-      <div className="space-y-4 lg:col-span-7 lg:space-y-0 xl:col-span-8">
+    <div className="space-y-4 lg:grid lg:grid-cols-12 lg:items-start lg:gap-6 lg:space-y-0">
+      <div className="space-y-4 lg:col-span-7 lg:space-y-5 xl:col-span-8">
       <section className="relative overflow-hidden rounded-[28px] bg-gradient-to-br from-amber-400 via-amber-500 to-orange-500 p-5 text-white shadow-[0_18px_40px_-18px_rgb(245_158_11/0.9)]">
         <div className="pointer-events-none absolute -right-10 -top-10 size-40 rounded-full bg-white/15 blur-2xl" />
         <div className="pointer-events-none absolute -bottom-14 -left-6 size-44 rounded-full bg-orange-300/30 blur-2xl" />
@@ -341,22 +340,11 @@ export function TodayTab() {
         </div>
       </section>
 
-      <div className="lg:hidden">
-        <RealOutcomesStrip />
-        <div className="mt-4">
-          <WeeklyRhythmCard />
-        </div>
-      </div>
-      </div>
-
-      <div className="hidden lg:col-span-5 lg:flex lg:flex-col lg:gap-4 xl:col-span-4">
+      <div className="space-y-4 lg:hidden">
         <RealOutcomesStrip />
         <WeeklyRhythmCard />
       </div>
-      </div>
 
-      <div className="lg:grid lg:grid-cols-12 lg:items-start lg:gap-6">
-      <div className="space-y-4 lg:col-span-7 lg:space-y-5 xl:col-span-8">
       {stats.recovery?.needsRecovery && <RecoveryCard />}
 
       {pendingReviewTotal > 0 && (
@@ -583,6 +571,12 @@ export function TodayTab() {
       </div>
 
       <div className="space-y-4 lg:col-span-5 lg:space-y-5 lg:sticky lg:top-6 xl:col-span-4">
+      <div className="hidden lg:block">
+        <RealOutcomesStrip />
+      </div>
+      <div className="hidden lg:block">
+        <WeeklyRhythmCard />
+      </div>
       {weightGoal && (
         <div className="hidden lg:block">
           <WeightQuickLog goal={weightGoal} />
@@ -592,7 +586,6 @@ export function TodayTab() {
       <WeeklyRecapCard />
 
       <ProjectRadar projects={data.radarProjects} syncStale={Boolean(stats.syncHealth?.stale)} />
-      </div>
       </div>
 
       {actionModal && <ActionFormModal action={actionModal.action} onClose={() => setActionModal(null)} />}

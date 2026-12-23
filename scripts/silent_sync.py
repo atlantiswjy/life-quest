@@ -157,7 +157,8 @@ ACTION_HINTS = (
     "authorize",
 )
 EXTERNAL_WAIT_PATTERNS = (
-    re.compile(r"取得[^。！？\n]{0,24}(?:授权|许可|批准|审批|认证|资质|材料|凭证)"),
+    re.compile(r"取得[^。！？\n]{0,24}(?:授权|许可|批准|审批|认证|资质|材料|凭证|有权使用|实拍底片|实拍视频|扫描网格)"),
+    re.compile(r"提供[^。！？\n]{0,24}(?:有权使用|实拍底片|实拍视频|授权网格)"),
     re.compile(r"等待[^。！？\n]{0,24}提供"),
     re.compile(r"等待对方"),
     re.compile(r"等待第三方"),
@@ -338,9 +339,14 @@ def _section_kind(heading: str) -> str:
         return "done"
     if any(
         keyword in normalized
-        for keyword in ("下一步", "后续步骤", "执行步骤", "操作步骤", "行动步骤", "待办", "步骤", "next step", "next steps", "todo")
+        for keyword in ("下一步", "后续步骤", "执行步骤", "操作步骤", "行动步骤", "待办", "步骤", "需要本人", "next step", "next steps", "todo")
     ):
         return "next"
+    if any(
+        keyword in normalized
+        for keyword in ("上次进展", "已完成", "历史进展", "本次完成", "背景", "现状", "previous progress", "completed")
+    ):
+        return "history"
     return ""
 
 
@@ -430,6 +436,11 @@ def _sentences(lines: list[str]) -> list[str]:
     return sentences
 
 
+def _is_past_progress_line(text: str) -> bool:
+    stripped = _clean_inline(text)
+    return bool(re.match(r"^(?:已完成|已找到|已核实|已通过|已上线|已修复|已同步|本次完成)", stripped))
+
+
 def _extract_steps(description: str, title: str) -> list[str]:
     sections = _description_sections(description)
     next_lines: list[str] = []
@@ -437,6 +448,8 @@ def _extract_steps(description: str, title: str) -> list[str]:
     non_done_lines: list[str] = []
     for heading, lines in sections:
         kind = _section_kind(heading)
+        if kind == "history":
+            continue
         cleaned_lines = _section_lines(lines)
         if kind == "next":
             next_lines.extend(cleaned_lines)
@@ -445,15 +458,17 @@ def _extract_steps(description: str, title: str) -> list[str]:
         else:
             non_done_lines.extend(lines)
 
-    steps = _dedupe_items(next_lines, limit=3)
+    steps = _dedupe_items([line for line in next_lines if not _is_past_progress_line(line)], limit=3)
     if not steps:
         for item in _list_items(non_done_lines):
+            if _is_past_progress_line(item):
+                continue
             if normalize_title(item) not in {normalize_title(step) for step in steps}:
                 steps.append(item)
             if len(steps) >= 3:
                 break
     if not steps:
-        sentence_candidates = _sentences(non_done_lines)
+        sentence_candidates = [s for s in _sentences(non_done_lines) if not _is_past_progress_line(s)]
         actionable_sentences = [sentence for sentence in sentence_candidates if _has_action_hint(sentence)]
         for sentence in actionable_sentences + sentence_candidates:
             if normalize_title(sentence) not in {normalize_title(step) for step in steps}:
@@ -461,7 +476,7 @@ def _extract_steps(description: str, title: str) -> list[str]:
             if len(steps) >= 3:
                 break
     if not steps:
-        steps = _dedupe_items(done_lines, limit=3)
+        steps = _dedupe_items([line for line in done_lines if not _is_past_progress_line(line)], limit=3)
     steps = _dedupe_items(steps, limit=3)
     if steps:
         return steps
