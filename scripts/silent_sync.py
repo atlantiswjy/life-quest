@@ -661,28 +661,35 @@ def _build_focus_task(
         return None
 
     priority = _issue_priority(issue)
-    steps = _extract_steps(description, clean_title)
-    done_criteria = _extract_done_criteria(description, clean_title)
-    instruction = steps[0] if steps else clean_title
+    def _cap(text: str, limit: int) -> str:
+        cleaned = text.strip()
+        if len(cleaned) <= limit:
+            return cleaned
+        return cleaned[: max(1, limit - 1)].rstrip() + "…"
+
+    steps = [_cap(step, 96) for step in _extract_steps(description, clean_title) if step.strip()][:3]
+    done_criteria = _cap(_extract_done_criteria(description, clean_title), 236)
+    instruction = _cap(steps[0] if steps else clean_title, 136)
     source_url = _http_url(issue.get("url"))
     spec: dict[str, Any] = {
         "instruction": instruction,
         "steps": steps,
         "doneCriteria": done_criteria,
         "estimateMinutes": min(90, max(10, len(steps) * 10)),
-        "proofHint": (
+        "proofHint": _cap(
             f"提交时附上 {identifier} 的结果说明或截图"
             if identifier
-            else "提交时附上结果说明或截图"
+            else "提交时附上结果说明或截图",
+            196,
         ),
         "contextTag": _context_tag(category, clean_title, description),
     }
     if identifier:
-        spec["sourceRef"] = identifier
+        spec["sourceRef"] = _cap(identifier, 196)
     if source_url:
         spec["sourceUrl"] = source_url
     if readiness == "waiting":
-        spec["blockedReason"] = blocked_reason or clean_title
+        spec["blockedReason"] = _cap(blocked_reason or clean_title, 490)
 
     priority_score = (
         READINESS_SCORES[readiness]

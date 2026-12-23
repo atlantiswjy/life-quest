@@ -381,6 +381,33 @@ class SilentSyncTests(unittest.TestCase):
         self.assertEqual(silent_sync._http_url("https://user:pass@example.com/a"), "")
         self.assertEqual(silent_sync._http_url("https://example.com/ok"), "https://example.com/ok")
 
+    def test_long_issue_steps_and_instruction_are_bounded_for_api_schema(self) -> None:
+        long_step = "步骤说明" * 60
+        issue = {
+            "id": "issue-long-1",
+            "identifier": "GERE-99",
+            "project_id": "proj-1",
+            "project_title": "Ops",
+            "title": "核对长任务详情",
+            "description": f"- {long_step}\n- 第二步完成检查",
+            "status": "blocked",
+            "priority": "high",
+            "assignee_type": "member",
+            "updated_at": iso_days_ago(0),
+            "url": "",
+        }
+        payload = silent_sync.build_payload(
+            {"projects": [{"title": "Ops", "status": "active", "local_paths": []}]},
+            [{"id": "proj-1", "title": "Ops", "local_paths": []}],
+            [],
+            [issue],
+        )
+        spec = payload["focusTasks"][0]["spec"]
+        self.assertLessEqual(len(spec["instruction"]), 140)
+        self.assertLessEqual(len(spec["doneCriteria"]), 240)
+        for step in spec["steps"]:
+            self.assertLessEqual(len(step), 100)
+
 
 class OutboxTests(unittest.TestCase):
     def test_flush_outbox_posts_sync_and_events(self) -> None:
