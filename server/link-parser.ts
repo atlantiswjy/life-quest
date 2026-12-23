@@ -330,6 +330,33 @@ export function isPublicIpAddress(address: string): boolean {
   return false;
 }
 
+const RESTRICTED_HOST_SUFFIXES = ['.localhost', '.local', '.internal', '.lan', '.home.arpa'];
+
+export function sanitizeSafePublicHttpUrl(rawUrl: string | null | undefined): string {
+  const trimmed = (rawUrl ?? '').trim();
+  if (!trimmed) return '';
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return '';
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+  if (parsed.username || parsed.password) return '';
+  const hostname = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (!hostname) return '';
+  if (
+    hostname === 'localhost' ||
+    RESTRICTED_HOST_SUFFIXES.some((suffix) => hostname.endsWith(suffix))
+  ) {
+    return '';
+  }
+  if (isIP(hostname) && !isPublicIpAddress(hostname)) {
+    return '';
+  }
+  return trimmed;
+}
+
 interface ResolvedSafeUrl {
   url: URL;
   address: string;
@@ -351,7 +378,10 @@ async function assertSafeUrl(rawUrl: string, lookup: WishLinkLookup): Promise<Re
   }
   const hostname = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
   if (!hostname) throw new HttpError(400, 'INVALID_URL', '链接缺少主机名');
-  if (hostname === 'localhost' || hostname.endsWith('.localhost')) {
+  if (
+    hostname === 'localhost' ||
+    RESTRICTED_HOST_SUFFIXES.some((suffix) => hostname.endsWith(suffix))
+  ) {
     throw new HttpError(400, 'UNSAFE_URL', '链接指向受限地址');
   }
 

@@ -31,7 +31,12 @@ import type {
   ReflectionSummary,
   ReviewStatus,
   SyncHealthStatus,
+  TaskContextTag,
+  TaskOwnerType,
+  TaskReadiness,
+  TaskSpec,
   UntrackedSpendRecord,
+  WeeklyRecapStats,
   WeeklyBonusStatus,
   WeightLog,
   WeightLogMutationResponse,
@@ -44,7 +49,12 @@ import type {
 import type { Db } from './db.js';
 import { getSetting, setSetting } from './db.js';
 import { HttpError } from './errors.js';
-import { extractFirstHttpUrl, parseWishLink, type LinkParserOptions } from './link-parser.js';
+import {
+  extractFirstHttpUrl,
+  parseWishLink,
+  sanitizeSafePublicHttpUrl,
+  type LinkParserOptions,
+} from './link-parser.js';
 import {
   addDays,
   addHours,
@@ -80,6 +90,10 @@ const RADAR_CATEGORIES: readonly RadarCategory[] = ['urgent', 'ops', 'dev', 'cre
 const RADAR_STATUSES: readonly RadarStatus[] = ['active', 'waiting', 'paused', 'done'];
 const WISH_TYPES: readonly WishType[] = ['item', 'experience'];
 const REFLECTION_RATINGS: readonly ReflectionRating[] = ['worth_it', 'meh', 'regret'];
+const CHECKIN_POLICIES: readonly ActionItem['checkinPolicy'][] = ['instant', 'note', 'evidence'];
+const TASK_OWNER_TYPES: readonly TaskOwnerType[] = ['human', 'agent'];
+const TASK_READINESS_TYPES: readonly TaskReadiness[] = ['actionable', 'waiting', 'needs_clarification'];
+const TASK_CONTEXT_TAGS: readonly TaskContextTag[] = ['desk', 'life', 'any'];
 const MAX_NOTE_LENGTH = 500;
 const RECENT_CHECKIN_LIMIT = 50;
 const RECENT_LEDGER_LIMIT = 50;
@@ -127,6 +141,7 @@ interface MilestoneRow {
   submission_note: string;
   evidence_url: string;
   review_note: string;
+  spec_json: string;
   sort_order: number;
 }
 
@@ -137,6 +152,10 @@ interface ActionRow {
   reward_amount: number;
   bucket_id: string;
   max_per_day: number;
+  checkin_policy: string;
+  spec_json: string;
+  step_progress_date: string;
+  step_progress_json: string;
   archived: number;
   sort_order: number;
   created_at: string;
@@ -215,6 +234,12 @@ interface FocusTaskRow {
   bucket_id: string;
   source: string;
   reason: string;
+  owner_type: string;
+  readiness: string;
+  spec_json: string;
+  step_progress_json: string;
+  snoozed_until: string | null;
+  snooze_count: number;
   status: string;
   submitted_at: string | null;
   submission_note: string;
@@ -237,6 +262,9 @@ interface RadarProjectRow {
   summary: string;
   next_action: string;
   source_url: string;
+  agent_task_count: number;
+  human_task_count: number;
+  needs_clarification_count: number;
   updated_at: string;
 }
 
@@ -335,6 +363,113 @@ function assertHttpUrl(value: string | null | undefined, label: string): string 
   return trimmed;
 }
 
+export type MutationActor = 'player' | 'referee';
+
+export function assertRefereeMutation(verifierEnabled: boolean, actor: MutationActor = 'player'): void {
+  if (verifierEnabled && actor === 'player') {
+    throw new HttpError(403, 'VERIFIER_REQUIRED', '独立验证模式下请使用裁判接口执行该修改');
+  }
+}
+
+function parseTaskSpecJson(value: string | null | undefined): TaskSpec {
+  if (!value) return {};
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as TaskSpec) : {};
+  } catch {
+    return {};
+  }
+}
+
+function parseNumberArray(value: string | null | undefined): number[] {
+  if (!value) return [];
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    return Array.isArray(parsed)
+      ? parsed.filter((item): item is number => Number.isInteger(item) && item >= 0)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+export function sanitizeTaskSpec(input: TaskSpec | null | undefined): TaskSpec {
+  const spec: TaskSpec = {};
+  const source = input ?? {};
+  const instruction = (source.instruction ?? '').trim();
+  if (instruction) {
+    if (instruction.length > 140) {
+      throw new HttpError(400, 'VALIDATION_ERROR', '任务指令不能超过 140 字');
+    }
+    spec.instruction = instruction;
+  }
+  if (source.steps !== undefined) {
+    const steps = source.steps
+      .map((step) => step.trim())
+      .filter((step) => step.length > 0)
+      .slice(0, 5);
+    if (steps.some((step) => step.length > 100)) {
+      throw new HttpError(400, 'VALIDATION_ERROR', '任务步骤不能超过 100 字');
+    }
+    if (steps.length > 5) throw new HttpError(400, 'VALIDATION_ERROR', '任务步骤最多 5 条');
+    spec.steps = steps;
+  }
+  const doneCriteria = (source.doneCriteria ?? '').trim();
+  if (doneCriteria) {
+    if (doneCriteria.length > 240) {
+      throw new HttpError(400, 'VALIDATION_ERROR', '完成标准不能超过 240 字');
+    }
+    spec.doneCriteria = doneCriteria;
+  }
+  if (source.estimateMinutes !== undefined) {
+    const estimateMinutes = source.estimateMinutes;
+    if (estimateMinutes !== null && (!Number.isInteger(estimateMinutes) || estimateMinutes <= 0 || estimateMinutes > 480)) {
+      throw new HttpError(400, 'VALIDATION_ERROR', '预计耗时需为 1–480 分钟');
+    }
+    spec.estimateMinutes = estimateMinutes;
+  }
+  const proofHint = (source.proofHint ?? '').trim();
+  if (proofHint) spec.proofHint = proofHint.slice(0, 200);
+  if (source.contextTag !== undefined) {
+    if (!TASK_CONTEXT_TAGS.includes(source.contextTag)) {
+      throw new HttpError(400, 'VALIDATION_ERROR', '任务场景不正确');
+    }
+    spec.contextTag = source.contextTag;
+  }
+  const sourceRef = (source.sourceRef ?? '').trim();
+  if (sourceRef) spec.sourceRef = sourceRef.slice(0, 200);
+  if (source.sourceUrl !== undefined) {
+    spec.sourceUrl = sanitizeSafePublicHttpUrl(source.sourceUrl);
+  }
+  const blockedReason = (source.blockedReason ?? '').trim();
+  if (blockedReason) spec.blockedReason = blockedReason.slice(0, 500);
+  return spec;
+}
+
+function assertCheckinPolicy(value: string | null | undefined): ActionItem['checkinPolicy'] {
+  if (value === undefined || value === null || value === '') return 'instant';
+  if (!CHECKIN_POLICIES.includes(value as ActionItem['checkinPolicy'])) {
+    throw new HttpError(400, 'VALIDATION_ERROR', '打卡策略不正确');
+  }
+  return value as ActionItem['checkinPolicy'];
+}
+
+function assertTaskOwnerType(value: string | null | undefined): TaskOwnerType {
+  if (value === undefined || value === null || value === '') return 'human';
+  if (!TASK_OWNER_TYPES.includes(value as TaskOwnerType)) {
+    throw new HttpError(400, 'VALIDATION_ERROR', '任务归属不正确');
+  }
+  return value as TaskOwnerType;
+}
+
+function assertTaskReadiness(value: string | null | undefined): TaskReadiness {
+  if (value === undefined || value === null || value === '') return 'actionable';
+  if (!TASK_READINESS_TYPES.includes(value as TaskReadiness)) {
+    throw new HttpError(400, 'VALIDATION_ERROR', '任务就绪状态不正确');
+  }
+  return value as TaskReadiness;
+}
+
 function assertOptionalGoalWeight(value: number | null | undefined, label: string): number | null {
   if (value === undefined || value === null) return null;
   if (!Number.isFinite(value) || value < 20 || value > 500) {
@@ -383,6 +518,7 @@ function mapMilestone(row: MilestoneRow): Milestone {
     evidenceUrl: row.evidence_url ?? '',
     reviewNote: row.review_note ?? '',
     sortOrder: row.sort_order,
+    spec: sanitizeTaskSpec(parseTaskSpecJson(row.spec_json)),
   };
 }
 
@@ -404,7 +540,7 @@ function mapGoal(row: GoalRow, milestones: Milestone[]): Goal {
   };
 }
 
-function mapAction(row: ActionRow, todayCheckinIds: string[]): ActionItem {
+function mapAction(row: ActionRow, todayCheckinIds: string[], today: string): ActionItem {
   return {
     id: row.id,
     goalId: row.goal_id,
@@ -412,6 +548,10 @@ function mapAction(row: ActionRow, todayCheckinIds: string[]): ActionItem {
     rewardAmount: row.reward_amount,
     bucketId: row.bucket_id,
     maxPerDay: row.max_per_day,
+    checkinPolicy: (row.checkin_policy || 'instant') as ActionItem['checkinPolicy'],
+    spec: sanitizeTaskSpec(parseTaskSpecJson(row.spec_json)),
+    completedStepIndexes:
+      row.step_progress_date === today ? parseNumberArray(row.step_progress_json) : [],
     archived: Boolean(row.archived),
     sortOrder: row.sort_order,
     createdAt: row.created_at,
@@ -503,6 +643,12 @@ function mapFocusTask(row: FocusTaskRow): FocusTask {
     bucketId: row.bucket_id,
     source: row.source,
     reason: row.reason,
+    ownerType: (row.owner_type || 'human') as TaskOwnerType,
+    readiness: (row.readiness || 'actionable') as TaskReadiness,
+    spec: sanitizeTaskSpec(parseTaskSpecJson(row.spec_json)),
+    completedStepIndexes: parseNumberArray(row.step_progress_json),
+    snoozedUntil: row.snoozed_until ?? null,
+    snoozeCount: row.snooze_count,
     status: row.status as FocusTask['status'],
     submittedAt: row.submitted_at,
     submissionNote: row.submission_note,
@@ -527,6 +673,9 @@ function mapRadarProject(row: RadarProjectRow): RadarProject {
     summary: row.summary,
     nextAction: row.next_action,
     sourceUrl: row.source_url,
+    agentTaskCount: row.agent_task_count,
+    humanTaskCount: row.human_task_count,
+    needsClarificationCount: row.needs_clarification_count,
     updatedAt: row.updated_at,
   };
 }
@@ -1465,6 +1614,104 @@ function computeReflectionSummary(db: Db, today: string): ReflectionSummary {
   };
 }
 
+function computePendingReviewSummary(db: Db): GameStats['pendingReviewSummary'] {
+  const focusTasks = (
+    db.prepare("SELECT COUNT(*) AS count FROM focus_tasks WHERE status = 'pending_review'").get() as {
+      count: number;
+    }
+  ).count;
+  const milestones = (
+    db.prepare("SELECT COUNT(*) AS count FROM milestones WHERE review_status = 'pending_review'").get() as {
+      count: number;
+    }
+  ).count;
+  const weightLogs = (
+    db.prepare("SELECT COUNT(*) AS count FROM weight_logs WHERE verification_status = 'pending'").get() as {
+      count: number;
+    }
+  ).count;
+  return {
+    focusTasks,
+    milestones,
+    weightLogs,
+    total: focusTasks + milestones + weightLogs,
+  };
+}
+
+function isDateInIsoWeek(value: string, start: string, end: string): boolean {
+  const date = todayInShanghai(new Date(value));
+  return !Number.isNaN(Date.parse(value)) && date >= start && date <= end;
+}
+
+function computeWeeklyRecap(
+  db: Db,
+  today: string,
+  activeDays: number,
+): WeeklyRecapStats {
+  const { weekKey, start, end } = getIsoWeekBounds(today);
+  const revenueRows = db
+    .prepare('SELECT event_kind, net_revenue, created_at FROM revenue_events')
+    .all() as Array<{ event_kind: string; net_revenue: number; created_at: string }>;
+  let verifiedRevenue = 0;
+  for (const row of revenueRows) {
+    if (!isDateInIsoWeek(row.created_at, start, end)) continue;
+    verifiedRevenue += row.event_kind === 'refund' ? -row.net_revenue : row.net_revenue;
+  }
+
+  let verifiedDeliveries = 0;
+  const milestoneRows = db
+    .prepare("SELECT completed_at FROM milestones WHERE completed = 1 AND completed_at IS NOT NULL")
+    .all() as Array<{ completed_at: string }>;
+  for (const row of milestoneRows) {
+    if (isDateInIsoWeek(row.completed_at, start, end)) verifiedDeliveries += 1;
+  }
+  const focusTaskRows = db
+    .prepare("SELECT completed_at FROM focus_tasks WHERE status = 'completed' AND completed_at IS NOT NULL")
+    .all() as Array<{ completed_at: string }>;
+  for (const row of focusTaskRows) {
+    if (isDateInIsoWeek(row.completed_at, start, end)) verifiedDeliveries += 1;
+  }
+
+  const weightRows = db
+    .prepare(
+      "SELECT log_date, weight_kg FROM weight_logs WHERE verification_status = 'verified' ORDER BY log_date ASC, created_at ASC, rowid ASC",
+    )
+    .all() as Array<{ log_date: string; weight_kg: number }>;
+  const inWeekWeights = weightRows.filter((row) => row.log_date >= start && row.log_date <= end);
+  let weightDeltaKg: number | null = null;
+  if (inWeekWeights.length > 0) {
+    const priorWeights = weightRows.filter((row) => row.log_date < start);
+    const baseline = priorWeights[priorWeights.length - 1] ?? inWeekWeights[0];
+    const latest = inWeekWeights[inWeekWeights.length - 1];
+    if (baseline && latest && baseline !== latest) {
+      const rawDelta = latest.weight_kg - baseline.weight_kg;
+      const delta = (Math.sign(rawDelta) * Math.round(Math.abs(rawDelta) * 10)) / 10;
+      weightDeltaKg = Object.is(delta, -0) ? 0 : delta;
+    }
+  }
+
+  const resistedRows = db
+    .prepare("SELECT price, resisted_at FROM wishes WHERE status = 'resisted' AND resisted_at IS NOT NULL")
+    .all() as Array<{ price: number; resisted_at: string }>;
+  let resistedAmount = 0;
+  let resistedCount = 0;
+  for (const row of resistedRows) {
+    if (!isDateInIsoWeek(row.resisted_at, start, end)) continue;
+    resistedAmount += row.price;
+    resistedCount += 1;
+  }
+
+  return {
+    weekKey,
+    verifiedRevenue,
+    verifiedDeliveries,
+    weightDeltaKg,
+    resistedAmount,
+    resistedCount,
+    activeDays,
+  };
+}
+
 function computeStats(db: Db, today: string, now: Date): GameStats {
   const totalBalanceRow = db.prepare('SELECT COALESCE(SUM(balance), 0) AS total FROM buckets').get() as {
     total: number;
@@ -1550,6 +1797,8 @@ function computeStats(db: Db, today: string, now: Date): GameStats {
     recovery: computeRecovery(db, today, restDaysUsedThisMonth),
     syncHealth: computeSyncHealth(db, now),
     reflectionSummary: computeReflectionSummary(db, today),
+    pendingReviewSummary: computePendingReviewSummary(db),
+    weeklyRecap: computeWeeklyRecap(db, today, activeDaysRow.count),
     redemptionFreezeUntil: getActiveRedemptionFreeze(db, now),
     recentActivity,
   };
@@ -1626,7 +1875,9 @@ function buildBootstrap(
     list.push(row.id);
     checkinIdsByAction.set(row.action_id, list);
   }
-  const actions: ActionItem[] = actionRows.map((row) => mapAction(row, checkinIdsByAction.get(row.id) ?? []));
+  const actions: ActionItem[] = actionRows.map((row) =>
+    mapAction(row, checkinIdsByAction.get(row.id) ?? [], today),
+  );
 
   const recentCheckinRows = db
     .prepare(
@@ -1675,7 +1926,7 @@ function loadActionItem(db: Db, actionId: string, now: Date): ActionItem {
       .prepare('SELECT id FROM checkins WHERE action_id = ? AND checkin_date = ? ORDER BY created_at ASC, rowid ASC')
       .all(actionId, today) as Array<{ id: string }>
   ).map((item) => item.id);
-  return mapAction(row, ids);
+  return mapAction(row, ids, todayInShanghai(now));
 }
 
 function loadGoal(db: Db, goalId: string): Goal {
@@ -1744,6 +1995,7 @@ export function updateBucket(
   nowInput: Date | string = new Date(),
   authRequired = false,
   verifierEnabled = false,
+  _actor: MutationActor = 'player',
 ): { bucket: Bucket; bootstrap: BootstrapResponse } {
   const now = toDate(nowInput);
   return db.transaction(() => {
@@ -1754,6 +2006,9 @@ export function updateBucket(
     if (icon.length > 50) throw new HttpError(400, 'VALIDATION_ERROR', '图标名称过长');
     const color = input.color !== undefined ? assertColor(input.color) : existing.color;
     const archived = input.archived !== undefined ? (input.archived ? 1 : 0) : existing.archived;
+    if (input.archived === true && existing.balance > 0) {
+      throw new HttpError(409, 'BUCKET_HAS_BALANCE', '额度池还有余额，不能归档');
+    }
     db.prepare('UPDATE buckets SET name = ?, icon = ?, color = ?, archived = ? WHERE id = ?').run(
       name,
       icon,
@@ -1774,6 +2029,9 @@ export interface CreateActionInput {
   bucketId: string;
   goalId?: string | null;
   maxPerDay?: number;
+  checkinPolicy?: ActionItem['checkinPolicy'];
+  spec?: TaskSpec;
+  sortOrder?: number;
 }
 
 export interface UpdateActionInput {
@@ -1782,6 +2040,8 @@ export interface UpdateActionInput {
   bucketId?: string;
   goalId?: string | null;
   maxPerDay?: number;
+  checkinPolicy?: ActionItem['checkinPolicy'];
+  spec?: TaskSpec;
   archived?: boolean;
   sortOrder?: number;
 }
@@ -1792,14 +2052,22 @@ export function createAction(
   nowInput: Date | string = new Date(),
   authRequired = false,
   verifierEnabled = false,
+  actor: MutationActor = 'player',
 ): { action: ActionItem; bootstrap: BootstrapResponse } {
   const now = toDate(nowInput);
+  assertRefereeMutation(verifierEnabled, actor);
   const title = assertNonEmptyTitle(input.title, '行动名称');
   const rewardAmount = assertInteger(input.rewardAmount, '奖励金额', 0, 1_000_000);
   const maxPerDay = input.maxPerDay === undefined ? 1 : assertInteger(input.maxPerDay, '每日上限', 1, 100);
-  if (verifierEnabled && rewardAmount > 30) {
+  if (verifierEnabled && actor === 'player' && rewardAmount > 30) {
     throw new HttpError(403, 'VERIFIER_REQUIRED', '独立验证模式下玩家创建的奖励金额上限为 30 元');
   }
+  const checkinPolicy = assertCheckinPolicy(input.checkinPolicy);
+  const spec = sanitizeTaskSpec(input.spec);
+  const sortOrder =
+    input.sortOrder === undefined
+      ? undefined
+      : assertInteger(input.sortOrder, '排序值', 0, 100_000);
 
   return db.transaction(() => {
     validateBucketRef(db, input.bucketId);
@@ -1813,8 +2081,19 @@ export function createAction(
       next: number;
     };
     db.prepare(
-      'INSERT INTO actions (id, goal_id, title, reward_amount, bucket_id, max_per_day, archived, sort_order, created_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)',
-    ).run(id, goalId, title, rewardAmount, input.bucketId, maxPerDay, nextRow.next, now.toISOString());
+      "INSERT INTO actions (id, goal_id, title, reward_amount, bucket_id, max_per_day, checkin_policy, spec_json, step_progress_date, step_progress_json, archived, sort_order, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', '[]', 0, ?, ?)",
+    ).run(
+      id,
+      goalId,
+      title,
+      rewardAmount,
+      input.bucketId,
+      maxPerDay,
+      checkinPolicy,
+      JSON.stringify(spec),
+      sortOrder ?? nextRow.next,
+      now.toISOString(),
+    );
     return {
       action: loadActionItem(db, id, now),
       bootstrap: buildBootstrap(db, authRequired, now, verifierEnabled),
@@ -1829,8 +2108,10 @@ export function updateAction(
   nowInput: Date | string = new Date(),
   authRequired = false,
   verifierEnabled = false,
+  actor: MutationActor = 'player',
 ): { action: ActionItem; bootstrap: BootstrapResponse } {
   const now = toDate(nowInput);
+  assertRefereeMutation(verifierEnabled, actor);
   return db.transaction(() => {
     const existing = requireActionRow(db, actionId);
     const title = input.title !== undefined ? assertNonEmptyTitle(input.title, '行动名称') : existing.title;
@@ -1840,6 +2121,7 @@ export function updateAction(
         : existing.reward_amount;
     if (
       verifierEnabled &&
+      actor === 'player' &&
       input.rewardAmount !== undefined &&
       (rewardAmount > existing.reward_amount || rewardAmount > 30)
     ) {
@@ -1860,9 +2142,31 @@ export function updateAction(
     const archived = input.archived !== undefined ? (input.archived ? 1 : 0) : existing.archived;
     const sortOrder =
       input.sortOrder !== undefined ? assertInteger(input.sortOrder, '排序值', 0, 100_000) : existing.sort_order;
+    const checkinPolicy =
+      input.checkinPolicy !== undefined
+        ? assertCheckinPolicy(input.checkinPolicy)
+        : (existing.checkin_policy as ActionItem['checkinPolicy']);
+    const spec =
+      input.spec !== undefined ? sanitizeTaskSpec(input.spec) : sanitizeTaskSpec(parseTaskSpecJson(existing.spec_json));
+    const stepProgress = input.spec?.steps !== undefined ? [] : parseNumberArray(existing.step_progress_json);
+    const stepProgressDate =
+      input.spec?.steps !== undefined ? '' : existing.step_progress_date;
     db.prepare(
-      'UPDATE actions SET title = ?, reward_amount = ?, bucket_id = ?, goal_id = ?, max_per_day = ?, archived = ?, sort_order = ? WHERE id = ?',
-    ).run(title, rewardAmount, bucketId, goalId, maxPerDay, archived, sortOrder, actionId);
+      'UPDATE actions SET title = ?, reward_amount = ?, bucket_id = ?, goal_id = ?, max_per_day = ?, checkin_policy = ?, spec_json = ?, step_progress_date = ?, step_progress_json = ?, archived = ?, sort_order = ? WHERE id = ?',
+    ).run(
+      title,
+      rewardAmount,
+      bucketId,
+      goalId,
+      maxPerDay,
+      checkinPolicy,
+      JSON.stringify(spec),
+      stepProgressDate,
+      JSON.stringify(stepProgress),
+      archived,
+      sortOrder,
+      actionId,
+    );
     return {
       action: loadActionItem(db, actionId, now),
       bootstrap: buildBootstrap(db, authRequired, now, verifierEnabled),
@@ -1876,8 +2180,10 @@ export function archiveAction(
   nowInput: Date | string = new Date(),
   authRequired = false,
   verifierEnabled = false,
+  actor: MutationActor = 'player',
 ): { ok: true; bootstrap: BootstrapResponse } {
   const now = toDate(nowInput);
+  assertRefereeMutation(verifierEnabled, actor);
   return db.transaction(() => {
     requireActionRow(db, actionId);
     db.prepare('UPDATE actions SET archived = 1 WHERE id = ?').run(actionId);
@@ -1893,6 +2199,7 @@ export function recordCheckin(
   nowInput: Date | string = new Date(),
   authRequired = false,
   verifierEnabled = false,
+  evidenceUrl?: string,
 ): CheckinMutationResponse {
   const now = toDate(nowInput);
   const today = todayInShanghai(now);
@@ -1904,9 +2211,28 @@ export function recordCheckin(
     throw new HttpError(400, 'INVALID_DATE', '只能打卡今天或昨天');
   }
   const noteText = assertNote(note, MAX_NOTE_LENGTH);
+  const safeEvidenceUrl = evidenceUrl !== undefined ? sanitizeSafePublicHttpUrl(evidenceUrl) : '';
 
   return db.transaction(() => {
     const action = requireActionRow(db, actionId);
+    if (action.checkin_policy === 'note' && noteText.length < 2) {
+      throw new HttpError(400, 'NOTE_REQUIRED', '请简短记录今天具体完成了什么');
+    }
+    if (action.checkin_policy === 'evidence') {
+      if (!safeEvidenceUrl) {
+        throw new HttpError(400, 'EVIDENCE_REQUIRED', '该行动需要附上有效的公开成果链接');
+      }
+    }
+    const storedNote = safeEvidenceUrl
+      ? (() => {
+          if (!noteText) return safeEvidenceUrl;
+          const separator = ' · ';
+          const remaining = MAX_NOTE_LENGTH - safeEvidenceUrl.length - separator.length;
+          if (remaining <= 0) return safeEvidenceUrl;
+          const clippedNote = noteText.length > remaining ? noteText.slice(0, remaining).trimEnd() : noteText;
+          return clippedNote ? `${clippedNote}${separator}${safeEvidenceUrl}` : safeEvidenceUrl;
+        })()
+      : noteText;
     if (action.archived) throw new HttpError(409, 'ACTION_ARCHIVED', '该行动已归档');
     if (action.goal_id) {
       const linkedGoal = findGoalRow(db, action.goal_id);
@@ -1926,7 +2252,11 @@ export function recordCheckin(
     const createdAt = now.toISOString();
     db.prepare(
       'INSERT INTO checkins (id, action_id, checkin_date, reward_amount, bucket_id, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-    ).run(checkinId, actionId, checkinDate, action.reward_amount, action.bucket_id, noteText, createdAt);
+    ).run(checkinId, actionId, checkinDate, action.reward_amount, action.bucket_id, storedNote, createdAt);
+    db.prepare("UPDATE actions SET step_progress_date = ?, step_progress_json = '[]' WHERE id = ?").run(
+      today,
+      actionId,
+    );
     creditBaseReward(
       db,
       {
@@ -1947,6 +2277,137 @@ export function recordCheckin(
     return {
       checkin: mapCheckin(checkinRow),
       weeklyBonusAwarded,
+      bootstrap: buildBootstrap(db, authRequired, now, verifierEnabled),
+    };
+  })();
+}
+
+function normalizeStepIndexes(
+  indexes: number[],
+  stepCount: number,
+): number[] {
+  if (
+    !Array.isArray(indexes) ||
+    indexes.some((index) => !Number.isInteger(index) || index < 0 || index >= stepCount)
+  ) {
+    throw new HttpError(400, 'VALIDATION_ERROR', '任务步骤序号不正确');
+  }
+  return [...new Set(indexes)].sort((a, b) => a - b);
+}
+
+export function setActionStepProgress(
+  db: Db,
+  actionId: string,
+  completedStepIndexes: number[],
+  nowInput: Date | string = new Date(),
+  authRequired = false,
+  verifierEnabled = false,
+): { action: ActionItem; bootstrap: BootstrapResponse } {
+  const now = toDate(nowInput);
+  const today = todayInShanghai(now);
+  return db.transaction(() => {
+    const action = requireActionRow(db, actionId);
+    if (action.archived) {
+      throw new HttpError(409, 'ACTION_ARCHIVED', '该行动已归档');
+    }
+    if (action.goal_id) {
+      const linkedGoal = findGoalRow(db, action.goal_id);
+      if (linkedGoal && linkedGoal.status !== 'active') {
+        throw new HttpError(409, 'GOAL_INACTIVE', '该行动所属目标已停用或归档');
+      }
+    }
+    const indexes = normalizeStepIndexes(completedStepIndexes, action.spec_json ? parseTaskSpecJson(action.spec_json).steps?.length ?? 0 : 0);
+    db.prepare('UPDATE actions SET step_progress_date = ?, step_progress_json = ? WHERE id = ?').run(
+      today,
+      JSON.stringify(indexes),
+      actionId,
+    );
+    return {
+      action: loadActionItem(db, actionId, now),
+      bootstrap: buildBootstrap(db, authRequired, now, verifierEnabled),
+    };
+  })();
+}
+
+export function setFocusTaskStepProgress(
+  db: Db,
+  focusTaskId: string,
+  completedStepIndexes: number[],
+  nowInput: Date | string = new Date(),
+  authRequired = false,
+  verifierEnabled = false,
+): { focusTask: FocusTask; bootstrap: BootstrapResponse } {
+  const now = toDate(nowInput);
+  return db.transaction(() => {
+    const task = requireFocusTaskRow(db, focusTaskId);
+    if (task.status !== 'active') {
+      throw new HttpError(409, 'FOCUS_TASK_NOT_ACTIVE', '只有进行中的重点任务可以更新步骤进度');
+    }
+    const indexes = normalizeStepIndexes(
+      completedStepIndexes,
+      parseTaskSpecJson(task.spec_json).steps?.length ?? 0,
+    );
+    db.prepare('UPDATE focus_tasks SET step_progress_json = ? WHERE id = ?').run(
+      JSON.stringify(indexes),
+      focusTaskId,
+    );
+    return {
+      focusTask: mapFocusTask(requireFocusTaskRow(db, focusTaskId)),
+      bootstrap: buildBootstrap(db, authRequired, now, verifierEnabled),
+    };
+  })();
+}
+
+export function snoozeFocusTask(
+  db: Db,
+  focusTaskId: string,
+  input: { hours?: number; reason?: string },
+  nowInput: Date | string = new Date(),
+  authRequired = false,
+  verifierEnabled = false,
+): { focusTask: FocusTask; bootstrap: BootstrapResponse } {
+  const now = toDate(nowInput);
+  const rawHours = input.hours ?? 24;
+  if (!Number.isFinite(rawHours)) {
+    throw new HttpError(400, 'VALIDATION_ERROR', '延迟小时数必须是数字');
+  }
+  const hours = Math.min(72, Math.max(1, Math.round(rawHours)));
+  const reason = assertNote(input.reason, 500);
+  return db.transaction(() => {
+    const task = requireFocusTaskRow(db, focusTaskId);
+    if (task.status !== 'active') {
+      throw new HttpError(409, 'FOCUS_TASK_NOT_ACTIVE', '只有进行中的重点任务可以延迟');
+    }
+    const snoozedUntil = new Date(now.getTime() + hours * 3_600_000).toISOString();
+    db.prepare(
+      'UPDATE focus_tasks SET snoozed_until = ?, snooze_count = snooze_count + 1, updated_at = ? WHERE id = ?',
+    ).run(snoozedUntil, now.toISOString(), focusTaskId);
+    return {
+      focusTask: mapFocusTask(requireFocusTaskRow(db, focusTaskId)),
+      bootstrap: buildBootstrap(db, authRequired, now, verifierEnabled),
+    };
+  })();
+}
+
+export function unsnoozeFocusTask(
+  db: Db,
+  focusTaskId: string,
+  nowInput: Date | string = new Date(),
+  authRequired = false,
+  verifierEnabled = false,
+): { focusTask: FocusTask; bootstrap: BootstrapResponse } {
+  const now = toDate(nowInput);
+  return db.transaction(() => {
+    const task = requireFocusTaskRow(db, focusTaskId);
+    if (task.status !== 'active') {
+      throw new HttpError(409, 'FOCUS_TASK_NOT_ACTIVE', '只有进行中的重点任务可以取消延迟');
+    }
+    db.prepare('UPDATE focus_tasks SET snoozed_until = NULL, updated_at = ? WHERE id = ?').run(
+      now.toISOString(),
+      focusTaskId,
+    );
+    return {
+      focusTask: mapFocusTask(requireFocusTaskRow(db, focusTaskId)),
       bootstrap: buildBootstrap(db, authRequired, now, verifierEnabled),
     };
   })();
@@ -2213,8 +2674,10 @@ export function completeMilestone(
   nowInput: Date | string = new Date(),
   authRequired = false,
   verifierEnabled = false,
+  actor: MutationActor = 'player',
 ): MilestoneCompleteResponse {
   const now = toDate(nowInput);
+  assertRefereeMutation(verifierEnabled, actor);
   return db.transaction(() => {
     if (verifierEnabled) {
       throw new HttpError(403, 'VERIFIER_REQUIRED', '独立验证模式下请提交里程碑验收，不能直接完成');
@@ -2248,6 +2711,7 @@ export interface MilestoneInput {
   rewardAmount?: number;
   rewardBucketId?: string | null;
   isMajor?: boolean;
+  spec?: TaskSpec;
 }
 
 export interface UpdateMilestoneInput {
@@ -2257,6 +2721,7 @@ export interface UpdateMilestoneInput {
   rewardAmount?: number;
   rewardBucketId?: string | null;
   isMajor?: boolean;
+  spec?: TaskSpec;
 }
 
 export interface CreateGoalInput {
@@ -2289,10 +2754,22 @@ function insertMilestone(db: Db, goalId: string, input: MilestoneInput, sortOrde
     ? validateBucketRef(db, input.rewardBucketId).id
     : getDefaultBucketRow(db).id;
   const isMajor = input.isMajor ? 1 : 0;
+  const spec = sanitizeTaskSpec(input.spec);
   const id = randomUUID();
   db.prepare(
-    'INSERT INTO milestones (id, goal_id, title, target_value, reward_shards, reward_amount, reward_bucket_id, is_major, completed, completed_at, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?)',
-  ).run(id, goalId, title, targetValue, rewardShards, rewardAmount, rewardBucketId, isMajor, sortOrder);
+    "INSERT INTO milestones (id, goal_id, title, target_value, reward_shards, reward_amount, reward_bucket_id, is_major, completed, completed_at, spec_json, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)",
+  ).run(
+    id,
+    goalId,
+    title,
+    targetValue,
+    rewardShards,
+    rewardAmount,
+    rewardBucketId,
+    isMajor,
+    JSON.stringify(spec),
+    sortOrder,
+  );
   return requireMilestoneRow(db, id);
 }
 
@@ -2302,8 +2779,10 @@ export function createGoal(
   nowInput: Date | string = new Date(),
   authRequired = false,
   verifierEnabled = false,
+  actor: MutationActor = 'player',
 ): { goal: Goal; bootstrap: BootstrapResponse } {
   const now = toDate(nowInput);
+  assertRefereeMutation(verifierEnabled, actor);
   const title = assertNonEmptyTitle(input.title, '目标名称');
   const description = assertNote(input.description, 2000);
   if (!GOAL_CATEGORIES.includes(input.category)) {
@@ -2352,8 +2831,10 @@ export function updateGoal(
   nowInput: Date | string = new Date(),
   authRequired = false,
   verifierEnabled = false,
+  actor: MutationActor = 'player',
 ): { goal: Goal; bootstrap: BootstrapResponse } {
   const now = toDate(nowInput);
+  assertRefereeMutation(verifierEnabled, actor);
   return db.transaction(() => {
     const existing = requireGoalRow(db, goalId);
     const title = input.title !== undefined ? assertNonEmptyTitle(input.title, '目标名称') : existing.title;
@@ -2387,8 +2868,10 @@ export function archiveGoal(
   nowInput: Date | string = new Date(),
   authRequired = false,
   verifierEnabled = false,
+  actor: MutationActor = 'player',
 ): { ok: true; bootstrap: BootstrapResponse } {
   const now = toDate(nowInput);
+  assertRefereeMutation(verifierEnabled, actor);
   return db.transaction(() => {
     requireGoalRow(db, goalId);
     db.prepare("UPDATE goals SET status = 'archived' WHERE id = ?").run(goalId);
@@ -2404,8 +2887,10 @@ export function createMilestone(
   nowInput: Date | string = new Date(),
   authRequired = false,
   verifierEnabled = false,
+  actor: MutationActor = 'player',
 ): { milestone: Milestone; bootstrap: BootstrapResponse } {
   const now = toDate(nowInput);
+  assertRefereeMutation(verifierEnabled, actor);
   return db.transaction(() => {
     requireGoalRow(db, goalId);
     const nextRow = db
@@ -2423,14 +2908,16 @@ export function updateMilestone(
   nowInput: Date | string = new Date(),
   authRequired = false,
   verifierEnabled = false,
+  actor: MutationActor = 'player',
 ): { milestone: Milestone; bootstrap: BootstrapResponse } {
   const now = toDate(nowInput);
+  assertRefereeMutation(verifierEnabled, actor);
   return db.transaction(() => {
     const existing = requireMilestoneRow(db, milestoneId);
     if (existing.completed) {
       throw new HttpError(409, 'MILESTONE_COMPLETED', '已完成的里程碑不能修改');
     }
-    if (verifierEnabled) {
+    if (verifierEnabled && actor === 'player') {
       if (input.rewardAmount !== undefined && input.rewardAmount > existing.reward_amount) {
         throw new HttpError(403, 'VERIFIER_REQUIRED', '独立验证模式下玩家不能自行提高里程碑奖励金额');
       }
@@ -2457,9 +2944,22 @@ export function updateMilestone(
           : getDefaultBucketRow(db).id
         : existing.reward_bucket_id;
     const isMajor = input.isMajor !== undefined ? (input.isMajor ? 1 : 0) : existing.is_major;
+    const spec =
+      input.spec !== undefined
+        ? sanitizeTaskSpec(input.spec)
+        : sanitizeTaskSpec(parseTaskSpecJson(existing.spec_json));
     db.prepare(
-      'UPDATE milestones SET title = ?, target_value = ?, reward_shards = ?, reward_amount = ?, reward_bucket_id = ?, is_major = ? WHERE id = ?',
-    ).run(title, targetValue, rewardShards, rewardAmount, rewardBucketId, isMajor, milestoneId);
+      'UPDATE milestones SET title = ?, target_value = ?, reward_shards = ?, reward_amount = ?, reward_bucket_id = ?, is_major = ?, spec_json = ? WHERE id = ?',
+    ).run(
+      title,
+      targetValue,
+      rewardShards,
+      rewardAmount,
+      rewardBucketId,
+      isMajor,
+      JSON.stringify(spec),
+      milestoneId,
+    );
     return {
       milestone: mapMilestone(requireMilestoneRow(db, milestoneId)),
       bootstrap: buildBootstrap(db, authRequired, now, verifierEnabled),
@@ -2473,8 +2973,10 @@ export function deleteMilestone(
   nowInput: Date | string = new Date(),
   authRequired = false,
   verifierEnabled = false,
+  actor: MutationActor = 'player',
 ): { ok: true; bootstrap: BootstrapResponse } {
   const now = toDate(nowInput);
+  assertRefereeMutation(verifierEnabled, actor);
   return db.transaction(() => {
     const milestone = requireMilestoneRow(db, milestoneId);
     if (milestone.completed) {
@@ -2610,12 +3112,35 @@ export function updateWish(
   nowInput: Date | string = new Date(),
   authRequired = false,
   verifierEnabled = false,
+  actor: MutationActor = 'player',
 ): { wish: WishItem; bootstrap: BootstrapResponse } {
   const now = toDate(nowInput);
   return db.transaction(() => {
     const existing = requireWishRow(db, wishId);
     if (existing.status !== 'pending') {
       throw new HttpError(409, 'WISH_NOT_PENDING', '只能编辑待决定的心愿');
+    }
+    if (verifierEnabled && actor === 'player') {
+      if (input.price !== undefined && input.price < existing.price) {
+        throw new HttpError(403, 'VERIFIER_REQUIRED', '独立验证模式下玩家不能降低心愿价格');
+      }
+      if (input.shardsRequired !== undefined && input.shardsRequired < existing.shards_required) {
+        throw new HttpError(403, 'VERIFIER_REQUIRED', '独立验证模式下玩家不能降低大件碎片要求');
+      }
+      if (input.coolingHours !== undefined && input.coolingHours < existing.cooling_hours) {
+        throw new HttpError(403, 'VERIFIER_REQUIRED', '独立验证模式下玩家不能缩短冷静期');
+      }
+      if (input.coolingUntil !== undefined) {
+        const parsedInput = Date.parse(input.coolingUntil);
+        const parsedExisting = Date.parse(existing.cooling_until);
+        if (
+          !Number.isNaN(parsedInput) &&
+          !Number.isNaN(parsedExisting) &&
+          parsedInput < parsedExisting
+        ) {
+          throw new HttpError(403, 'VERIFIER_REQUIRED', '独立验证模式下玩家不能缩短冷静期');
+        }
+      }
     }
 
     const title = input.title !== undefined ? assertNonEmptyTitle(input.title, '心愿名称') : existing.title;
@@ -2641,7 +3166,14 @@ export function updateWish(
     let coolingUntilMs = Date.parse(existing.cooling_until);
     let coolingHours = existing.cooling_hours;
 
-    if (input.coolingHours !== undefined) {
+    if (actor === 'referee' && input.coolingHours !== undefined) {
+      const hours = assertInteger(input.coolingHours, '冷静期小时数', 0, 24 * 365);
+      const candidate = createdAtMs + hours * 3_600_000;
+      if (input.coolingUntil === undefined || candidate > coolingUntilMs) {
+        coolingUntilMs = candidate;
+      }
+      coolingHours = hours;
+    } else if (input.coolingHours !== undefined) {
       const hours = assertInteger(input.coolingHours, '冷静期小时数', 0, 24 * 365);
       const candidate = createdAtMs + hours * 3_600_000;
       if (candidate >= coolingUntilMs) {
@@ -2650,7 +3182,13 @@ export function updateWish(
       }
     }
 
-    if (input.coolingUntil !== undefined) {
+    if (actor === 'referee' && input.coolingUntil !== undefined) {
+      const parsed = Date.parse(input.coolingUntil);
+      if (Number.isNaN(parsed)) {
+        throw new HttpError(400, 'VALIDATION_ERROR', '冷却截止时间格式不正确');
+      }
+      coolingUntilMs = parsed;
+    } else if (input.coolingUntil !== undefined) {
       const parsed = Date.parse(input.coolingUntil);
       if (Number.isNaN(parsed)) {
         throw new HttpError(400, 'VALIDATION_ERROR', '冷却截止时间格式不正确');
@@ -2793,12 +3331,21 @@ export function deleteWish(
   nowInput: Date | string = new Date(),
   authRequired = false,
   verifierEnabled = false,
+  actor: MutationActor = 'player',
 ): { ok: true; bootstrap: BootstrapResponse } {
   const now = toDate(nowInput);
   return db.transaction(() => {
     const wish = requireWishRow(db, wishId);
-    if (wish.status !== 'pending') {
-      throw new HttpError(409, 'WISH_NOT_PENDING', '只能删除待决定的心愿');
+    if (
+      verifierEnabled &&
+      actor === 'player' &&
+      wish.status === 'pending'
+    ) {
+      throw new HttpError(
+        403,
+        'VERIFIER_REQUIRED',
+        '冷静期内的心愿请点「忍住了，不买了」；如确需删除请联系裁判',
+      );
     }
     db.prepare('DELETE FROM wishes WHERE id = ?').run(wishId);
     return { ok: true as const, bootstrap: buildBootstrap(db, authRequired, now, verifierEnabled) };
@@ -3617,6 +4164,9 @@ export interface SyncProjectInput {
   summary?: string;
   nextAction?: string;
   sourceUrl?: string;
+  agentTaskCount?: number;
+  humanTaskCount?: number;
+  needsClarificationCount?: number;
 }
 
 export interface SyncFocusTaskInput {
@@ -3633,6 +4183,9 @@ export interface SyncFocusTaskInput {
   bucketId?: string | null;
   source?: string;
   reason?: string;
+  ownerType?: TaskOwnerType;
+  readiness?: TaskReadiness;
+  spec?: TaskSpec;
 }
 
 export interface SyncProjectsInput {
@@ -3664,8 +4217,8 @@ export function syncProjects(
 
   return db.transaction(() => {
     const upsertRadar = db.prepare(`
-      INSERT INTO radar_projects (id, external_id, title, category, status, heartbeat_days, days_since_activity, health, last_activity_at, summary, next_action, source_url, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO radar_projects (id, external_id, title, category, status, heartbeat_days, days_since_activity, health, last_activity_at, summary, next_action, source_url, agent_task_count, human_task_count, needs_clarification_count, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(external_id) DO UPDATE SET
         title = excluded.title,
         category = excluded.category,
@@ -3677,9 +4230,13 @@ export function syncProjects(
         summary = excluded.summary,
         next_action = excluded.next_action,
         source_url = excluded.source_url,
+        agent_task_count = excluded.agent_task_count,
+        human_task_count = excluded.human_task_count,
+        needs_clarification_count = excluded.needs_clarification_count,
         updated_at = excluded.updated_at
     `);
 
+    const explicitCountProjects = new Set<string>();
     for (const project of projects) {
       const externalId = assertRequiredText(project.externalId, '项目外部 ID', 200);
       const title = assertRequiredText(project.title, '项目名称', 200);
@@ -3697,7 +4254,24 @@ export function syncProjects(
       const { daysSinceActivity, health } = computeRadarHealth(lastActivityAt, heartbeatDays, now);
       const summary = assertNote(project.summary, 2000);
       const nextAction = assertNote(project.nextAction, 2000);
-      const sourceUrl = assertHttpUrl(project.sourceUrl, '来源链接');
+      const sourceUrl = sanitizeSafePublicHttpUrl(project.sourceUrl);
+      const hasExplicitCounts =
+        project.agentTaskCount !== undefined ||
+        project.humanTaskCount !== undefined ||
+        project.needsClarificationCount !== undefined;
+      if (hasExplicitCounts) explicitCountProjects.add(externalId);
+      const agentTaskCount =
+        project.agentTaskCount === undefined
+          ? 0
+          : assertInteger(project.agentTaskCount, 'AI 任务数', 0, 100_000);
+      const humanTaskCount =
+        project.humanTaskCount === undefined
+          ? 0
+          : assertInteger(project.humanTaskCount, '人工任务数', 0, 100_000);
+      const needsClarificationCount =
+        project.needsClarificationCount === undefined
+          ? 0
+          : assertInteger(project.needsClarificationCount, '待澄清数', 0, 100_000);
       upsertRadar.run(
         randomUUID(),
         externalId,
@@ -3711,6 +4285,9 @@ export function syncProjects(
         summary,
         nextAction,
         sourceUrl,
+        agentTaskCount,
+        humanTaskCount,
+        needsClarificationCount,
         nowIso,
       );
     }
@@ -3720,9 +4297,10 @@ export function syncProjects(
       const upsertFocusTask = db.prepare(`
         INSERT INTO focus_tasks (
           id, external_id, project_external_id, project_title, title, priority_score, is_urgent, due_at,
-          base_reward_amount, starter_bonus_amount, reward_shards, bucket_id, source, reason, status,
-          submitted_at, submission_note, evidence_url, review_note, completed_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, '', '', '', NULL, ?)
+          base_reward_amount, starter_bonus_amount, reward_shards, bucket_id, source, reason, owner_type,
+          readiness, spec_json, status, submitted_at, submission_note, evidence_url, review_note,
+          completed_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, '', '', '', NULL, ?)
         ON CONFLICT(external_id) DO UPDATE SET
           project_external_id = excluded.project_external_id,
           project_title = excluded.project_title,
@@ -3736,7 +4314,9 @@ export function syncProjects(
           bucket_id = excluded.bucket_id,
           source = excluded.source,
           reason = excluded.reason,
-          status = excluded.status,
+          owner_type = excluded.owner_type,
+          readiness = excluded.readiness,
+          spec_json = excluded.spec_json,
           updated_at = excluded.updated_at
       `);
 
@@ -3772,8 +4352,26 @@ export function syncProjects(
           existing && (existing.status === 'pending_review' || existing.status === 'completed')
             ? existing.status
             : 'active';
-        const source = (task.source ?? 'verifier-sync').trim().slice(0, 100) || 'verifier-sync';
+        const source = (task.source ?? syncSource).trim().slice(0, 100) || syncSource;
         const reason = assertNote(task.reason, 2000);
+        const ownerType =
+          task.ownerType !== undefined
+            ? assertTaskOwnerType(task.ownerType)
+            : existing
+              ? assertTaskOwnerType(existing.owner_type)
+              : 'human';
+        const readiness =
+          task.readiness !== undefined
+            ? assertTaskReadiness(task.readiness)
+            : existing
+              ? assertTaskReadiness(existing.readiness)
+              : 'actionable';
+        const spec =
+          task.spec !== undefined
+            ? sanitizeTaskSpec(task.spec)
+            : existing
+              ? parseTaskSpecJson(existing.spec_json)
+              : {};
         const projectExternalId = (task.projectExternalId ?? '').trim() || null;
         const projectTitle = (task.projectTitle ?? '').trim().slice(0, 200);
         upsertFocusTask.run(
@@ -3791,9 +4389,21 @@ export function syncProjects(
           bucketId,
           source,
           reason,
+          ownerType,
+          readiness,
+          JSON.stringify(spec),
           status,
           nowIso,
         );
+        if (existing && task.spec !== undefined) {
+          const preservedIndexes = parseNumberArray(existing.step_progress_json).filter(
+            (index) => index < (spec.steps?.length ?? 0),
+          );
+          db.prepare('UPDATE focus_tasks SET step_progress_json = ? WHERE id = ?').run(
+            JSON.stringify(preservedIndexes),
+            existing.id,
+          );
+        }
         syncedFocusTasks += 1;
       }
 
@@ -3801,13 +4411,45 @@ export function syncProjects(
         const keepIds = focusTasks.map((task) => task.externalId);
         if (keepIds.length === 0) {
           db.prepare(
-            "UPDATE focus_tasks SET status = 'archived', updated_at = ? WHERE status IN ('active', 'pending_review')",
-          ).run(nowIso);
+            "UPDATE focus_tasks SET status = 'archived', updated_at = ? WHERE status = 'active' AND source = ?",
+          ).run(nowIso, syncSource);
         } else {
           const placeholders = keepIds.map(() => '?').join(', ');
           db.prepare(
-            `UPDATE focus_tasks SET status = 'archived', updated_at = ? WHERE status IN ('active', 'pending_review') AND external_id NOT IN (${placeholders})`,
-          ).run(nowIso, ...keepIds);
+            `UPDATE focus_tasks SET status = 'archived', updated_at = ? WHERE status = 'active' AND source = ? AND external_id NOT IN (${placeholders})`,
+          ).run(nowIso, syncSource, ...keepIds);
+        }
+      }
+
+      const focusProjectIds = (
+        db
+          .prepare('SELECT DISTINCT project_external_id FROM focus_tasks WHERE project_external_id IS NOT NULL')
+          .all() as Array<{ project_external_id: string }>
+      )
+        .map((row) => row.project_external_id)
+        .filter((projectExternalId) => !explicitCountProjects.has(projectExternalId));
+      if (focusProjectIds.length > 0) {
+        const updateCounts = db.prepare(
+          `UPDATE radar_projects SET
+            agent_task_count = (
+              SELECT COUNT(*) FROM focus_tasks ft
+              WHERE ft.project_external_id = radar_projects.external_id
+                AND ft.status != 'archived' AND ft.owner_type = 'agent'
+            ),
+            human_task_count = (
+              SELECT COUNT(*) FROM focus_tasks ft
+              WHERE ft.project_external_id = radar_projects.external_id
+                AND ft.status != 'archived' AND ft.owner_type = 'human'
+            ),
+            needs_clarification_count = (
+              SELECT COUNT(*) FROM focus_tasks ft
+              WHERE ft.project_external_id = radar_projects.external_id
+                AND ft.status != 'archived' AND ft.readiness = 'needs_clarification'
+            )
+          WHERE external_id = ?`,
+        );
+        for (const projectExternalId of focusProjectIds) {
+          updateCounts.run(projectExternalId);
         }
       }
     }

@@ -5,6 +5,7 @@ import { api, rest } from "../api";
 import { useApp } from "../store";
 import { bucketById, bucketColorClass, cn, formatWeight, sortByOrder, yuan } from "../utils";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { CopyPromptButton } from "./CopyPromptButton";
 import { EmptyState } from "./EmptyState";
 import { GoalFormModal } from "./GoalFormModal";
 import { MilestoneFormModal } from "./MilestoneFormModal";
@@ -27,11 +28,14 @@ const VERIFICATION_BADGES: Record<WeightLog["verificationStatus"], { label: stri
   rejected: { label: "已驳回", className: "bg-rose-50 text-rose-600 dark:bg-rose-500/15 dark:text-rose-300" },
 };
 
+const GOAL_PROMPT = "我想调整目标或里程碑：【填想改的内容】，帮我重新拆关卡和奖励";
+
 export function GoalsTab() {
   const { data, setBootstrap, toast, notifyError } = useApp();
   const [panel, setPanel] = useState<Panel | null>(null);
   const [busy, setBusy] = useState(false);
   const [showArchived, setShowArchived] = useState(false);
+  const verifierEnabled = data.verifierEnabled;
 
   const active = sortByOrder(data.goals).filter((goal) => goal.status === "active");
   const archived = sortByOrder(data.goals).filter((goal) => goal.status !== "active");
@@ -58,20 +62,28 @@ export function GoalsTab() {
           <h2 className="text-base font-bold">目标与里程碑</h2>
           <p className="text-xs text-stone-500 dark:text-slate-400">完成关卡，掉落碎片与奖金</p>
         </div>
-        <button type="button" className="btn-primary press" onClick={() => setPanel({ kind: "goal" })}>
-          <Plus size={16} aria-hidden /> 新建目标
-        </button>
+        {verifierEnabled ? (
+          <CopyPromptButton text={GOAL_PROMPT} label="向顾问提议调整目标" />
+        ) : (
+          <button type="button" className="btn-primary press" onClick={() => setPanel({ kind: "goal" })}>
+            <Plus size={16} aria-hidden /> 新建目标
+          </button>
+        )}
       </header>
 
       {active.length === 0 && (
         <EmptyState
           icon={Target}
           title="还没有进行中的目标"
-          hint="创建一个体重、项目或习惯目标，把它拆成一关一关的小胜利"
+          hint={verifierEnabled ? "直接跟我说想要什么目标，我来帮你拆成一关一关的小胜利" : "创建一个体重、项目或习惯目标，把它拆成一关一关的小胜利"}
           action={
-            <button type="button" className="btn-primary" onClick={() => setPanel({ kind: "goal" })}>
-              <Plus size={16} aria-hidden /> 新建目标
-            </button>
+            verifierEnabled ? (
+              <CopyPromptButton text={GOAL_PROMPT} label="向顾问提议调整目标" />
+            ) : (
+              <button type="button" className="btn-primary" onClick={() => setPanel({ kind: "goal" })}>
+                <Plus size={16} aria-hidden /> 新建目标
+              </button>
+            )
           }
         />
       )}
@@ -113,9 +125,11 @@ export function GoalsTab() {
                       </p>
                     </div>
                   </div>
-                  <button type="button" className="btn-soft" onClick={() => setPanel({ kind: "restore", goal })}>
-                    <ArchiveRestore size={14} aria-hidden /> 恢复
-                  </button>
+                  {!verifierEnabled && (
+                    <button type="button" className="btn-soft" onClick={() => setPanel({ kind: "restore", goal })}>
+                      <ArchiveRestore size={14} aria-hidden /> 恢复
+                    </button>
+                  )}
                 </div>
               ))}
             </div>
@@ -276,6 +290,7 @@ function MilestoneSubmitModal({ milestone, onClose }: { milestone: Milestone; on
 function GoalCard({ goal, onPanel }: { goal: Goal; onPanel: (panel: Panel) => void }) {
   const { data } = useApp();
   const [expanded, setExpanded] = useState(goal.category !== "weight");
+  const verifierEnabled = data.verifierEnabled;
   const completed = goal.milestones.filter((milestone) => milestone.completed).length;
   const total = goal.milestones.length;
   const progress = total === 0 ? 0 : Math.round((completed / total) * 100);
@@ -300,12 +315,16 @@ function GoalCard({ goal, onPanel }: { goal: Goal; onPanel: (panel: Panel) => vo
             </div>
           </div>
           <div className="flex shrink-0 items-center gap-1">
-            <button type="button" className="btn-ghost size-9 rounded-full px-0" onClick={() => onPanel({ kind: "goal", goal })} aria-label="编辑目标">
-              <Pencil size={16} aria-hidden />
-            </button>
-            <button type="button" className="btn-ghost size-9 rounded-full px-0" onClick={() => onPanel({ kind: "archive", goal })} aria-label="归档目标">
-              <Archive size={16} aria-hidden />
-            </button>
+            {!verifierEnabled && (
+              <>
+                <button type="button" className="btn-ghost size-9 rounded-full px-0" onClick={() => onPanel({ kind: "goal", goal })} aria-label="编辑目标">
+                  <Pencil size={16} aria-hidden />
+                </button>
+                <button type="button" className="btn-ghost size-9 rounded-full px-0" onClick={() => onPanel({ kind: "archive", goal })} aria-label="归档目标">
+                  <Archive size={16} aria-hidden />
+                </button>
+              </>
+            )}
           </div>
         </div>
         {goal.description && <p className="mt-2 text-sm text-stone-500 dark:text-slate-400">{goal.description}</p>}
@@ -366,7 +385,7 @@ function GoalCard({ goal, onPanel }: { goal: Goal; onPanel: (panel: Panel) => vo
               ))}
               {total === 0 && (
                 <li className="rounded-2xl border border-dashed border-stone-300 px-3 py-3 text-center text-xs text-stone-400 dark:border-slate-600 dark:text-slate-500">
-                  还没有里程碑，添加第一关吧
+                  {verifierEnabled ? "还没有关卡，直接跟我说想要什么关卡" : "还没有里程碑，添加第一关吧"}
                 </li>
               )}
             </ol>
@@ -375,13 +394,21 @@ function GoalCard({ goal, onPanel }: { goal: Goal; onPanel: (panel: Panel) => vo
       )}
 
       <footer className="flex items-center justify-between border-t border-stone-100 px-4 py-3 dark:border-slate-700/60">
-        <button
-          type="button"
-          onClick={() => onPanel({ kind: "milestone", goal })}
-          className="press flex items-center gap-1.5 text-sm font-bold text-amber-600 dark:text-amber-300"
-        >
-          <Plus size={16} aria-hidden /> 添加里程碑
-        </button>
+        {verifierEnabled ? (
+          <CopyPromptButton
+            compact
+            text={`关于目标「${goal.title}」，我想加一关或调整关卡：【填内容】`}
+            label="向顾问提议调整目标"
+          />
+        ) : (
+          <button
+            type="button"
+            onClick={() => onPanel({ kind: "milestone", goal })}
+            className="press flex items-center gap-1.5 text-sm font-bold text-amber-600 dark:text-amber-300"
+          >
+            <Plus size={16} aria-hidden /> 添加里程碑
+          </button>
+        )}
         {isWeight && <span className="text-xs text-stone-400 dark:text-slate-500">称重达标自动过关</span>}
       </footer>
     </article>
@@ -435,6 +462,7 @@ function MilestoneRow({
   const isNext = isWeight && goal.stabilization?.nextMilestoneId === milestone.id;
   const stabilizing = isNext && goal.stabilization ? goal.stabilization.consecutiveQualifyingDays : 0;
   const required = goal.stabilization?.requiredDays ?? goal.stabilizeDaysRequired;
+  const spec = milestone.spec ?? {};
 
   return (
     <li
@@ -490,6 +518,22 @@ function MilestoneRow({
             需补充：{milestone.reviewNote || "请补充说明后重新提交"}
           </p>
         )}
+        {spec.instruction && (
+          <p className="mt-1.5 text-xs leading-relaxed text-stone-500 dark:text-slate-400">{spec.instruction}</p>
+        )}
+        {(spec.steps?.length ?? 0) > 0 && (
+          <ol className="mt-1 list-decimal space-y-0.5 pl-4 text-xs text-stone-500 dark:text-slate-400">
+            {(spec.steps ?? []).map((step, index) => (
+              <li key={index}>{step}</li>
+            ))}
+          </ol>
+        )}
+        {spec.doneCriteria && (
+          <p className="mt-1 text-[11px] text-stone-400 dark:text-slate-500">过关标准：{spec.doneCriteria}</p>
+        )}
+        {spec.proofHint && (
+          <p className="mt-0.5 text-[11px] text-stone-400 dark:text-slate-500">凭证提示：{spec.proofHint}</p>
+        )}
       </div>
       {milestone.completed ? (
         <Trophy size={18} className="shrink-0 text-emerald-500" aria-hidden />
@@ -497,12 +541,16 @@ function MilestoneRow({
         <span className="shrink-0 text-xs text-stone-400 dark:text-slate-500">{isNext ? "稳住中" : "未解锁"}</span>
       ) : (
         <div className="flex shrink-0 items-center gap-1">
-          <button type="button" className="btn-ghost size-8 rounded-full px-0" onClick={() => onPanel({ kind: "milestone", goal, milestone })} aria-label="编辑里程碑">
-            <Pencil size={14} aria-hidden />
-          </button>
-          <button type="button" className="btn-ghost size-8 rounded-full px-0" onClick={() => onPanel({ kind: "deleteMilestone", milestone })} aria-label="删除里程碑">
-            <Trash2 size={14} aria-hidden />
-          </button>
+          {!verifierEnabled && (
+            <>
+              <button type="button" className="btn-ghost size-8 rounded-full px-0" onClick={() => onPanel({ kind: "milestone", goal, milestone })} aria-label="编辑里程碑">
+                <Pencil size={14} aria-hidden />
+              </button>
+              <button type="button" className="btn-ghost size-8 rounded-full px-0" onClick={() => onPanel({ kind: "deleteMilestone", milestone })} aria-label="删除里程碑">
+                <Trash2 size={14} aria-hidden />
+              </button>
+            </>
+          )}
           {verifierEnabled ? (
             milestone.reviewStatus === "pending_review" ? (
               <span className="chip shrink-0 bg-amber-50 text-amber-700 dark:bg-amber-400/15 dark:text-amber-300">待验收</span>

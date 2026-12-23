@@ -16,6 +16,7 @@ import type {
   LedgerEntry,
   Milestone,
   RadarProject,
+  TaskSpec,
   WishItem,
 } from '../shared/types.js';
 import { migrate, openDatabase, seedDefaults, type Db } from './db.js';
@@ -1066,7 +1067,12 @@ describe('buckets and transfers', () => {
       ).status,
     ).toBe(404);
 
-    await api.patch('/api/buckets/tech').send({ archived: true });
+    const archiveWithBalance = await api.patch('/api/buckets/tech').send({ archived: true });
+    expect(archiveWithBalance.status).toBe(409);
+    expect(archiveWithBalance.body.error).toBe('BUCKET_HAS_BALANCE');
+    ctx.db.prepare("UPDATE buckets SET balance = 0 WHERE id = 'tech'").run();
+    const archived = await api.patch('/api/buckets/tech').send({ archived: true });
+    expect(archived.status).toBe(200);
     const archivedTarget = await api
       .post('/api/buckets/transfer')
       .send({ fromBucketId: 'general', toBucketId: 'tech', amount: 5 });
@@ -1208,7 +1214,7 @@ describe('wishlist', () => {
 
     expect((await api.post(`/api/wishes/${wish.id}/redeem`).send({})).status).toBe(409);
     expect((await api.patch(`/api/wishes/${wish.id}`).send({ title: '改名' })).status).toBe(409);
-    expect((await api.delete(`/api/wishes/${wish.id}`)).status).toBe(409);
+    expect((await api.delete(`/api/wishes/${wish.id}`)).status).toBe(200);
   });
 
   it('records resisted wishes as savings and blocks further actions', async () => {
@@ -1229,7 +1235,7 @@ describe('wishlist', () => {
 
     expect((await api.post(`/api/wishes/${wishId}/redeem`).send({})).status).toBe(409);
     expect((await api.post(`/api/wishes/${wishId}/resist`).send({})).status).toBe(409);
-    expect((await api.delete(`/api/wishes/${wishId}`)).status).toBe(409);
+    expect((await api.delete(`/api/wishes/${wishId}`)).status).toBe(200);
 
     const second = await api
       .post('/api/wishes')
@@ -1237,8 +1243,8 @@ describe('wishlist', () => {
     const secondResist = await api.post(`/api/wishes/${second.body.wish.id}/resist`).send({});
     expect(secondResist.status).toBe(200);
     expect(secondResist.body.bootstrap.stats).toMatchObject({
-      totalResistedAmount: 280,
-      totalResistedCount: 2,
+      totalResistedAmount: 80,
+      totalResistedCount: 1,
     });
   });
 
@@ -1817,7 +1823,7 @@ describe('v2 monthly base budget cap and revenue', () => {
       const playerCookie = await login(vctx);
       const player = authed(vctx, playerCookie);
 
-      const created = await player.post('/api/goals').send({
+      const created = await vapi.post('/api/verifier/goals').send({
         title: '大额交付目标',
         category: 'project',
         milestones: [
@@ -1964,8 +1970,13 @@ describe('v2 verifier isolation and escrow', () => {
       const lowerMilestone = await player
         .patch('/api/milestones/milestone-project-scope')
         .send({ rewardAmount: 70 });
-      expect(lowerMilestone.status).toBe(200);
-      expect(lowerMilestone.body.milestone.rewardAmount).toBe(70);
+      expect(lowerMilestone.status).toBe(403);
+      expect(lowerMilestone.body.error).toBe('VERIFIER_REQUIRED');
+      const refereeLower = await request(vctx.app)
+        .patch('/api/verifier/milestones/milestone-project-scope')
+        .set('Authorization', `Bearer ${VERIFIER_KEY}`)
+        .send({ rewardAmount: 70 });
+      expect(refereeLower.status).toBe(200);
 
       const overCapAction = await player
         .post('/api/actions')
@@ -1975,7 +1986,8 @@ describe('v2 verifier isolation and escrow', () => {
       const cappedAction = await player
         .post('/api/actions')
         .send({ title: '上限行动', rewardAmount: 30, bucketId: 'general' });
-      expect(cappedAction.status).toBe(200);
+      expect(cappedAction.status).toBe(403);
+      expect(cappedAction.body.error).toBe('VERIFIER_REQUIRED');
       const raiseAction = await player
         .patch('/api/actions/action-morning-move')
         .send({ rewardAmount: 20 });
@@ -1984,7 +1996,8 @@ describe('v2 verifier isolation and escrow', () => {
       const lowerAction = await player
         .patch('/api/actions/action-morning-move')
         .send({ rewardAmount: 10 });
-      expect(lowerAction.status).toBe(200);
+      expect(lowerAction.status).toBe(403);
+      expect(lowerAction.body.error).toBe('VERIFIER_REQUIRED');
 
       const submitted = await player
         .post('/api/milestones/milestone-project-build/submit')
@@ -2676,6 +2689,7 @@ describe('v2 verifier project sync and focus tasks', () => {
       // replaceFocusTasks archives stale active tasks but keeps completed history.
       const extra = await vapi.post('/api/verifier/sync-projects').send({
         projects,
+        syncSource: 'workspace-sync',
         focusTasks: [
           {
             ...focusTasks[0],
@@ -2695,6 +2709,7 @@ describe('v2 verifier project sync and focus tasks', () => {
 
       const replaced = await vapi.post('/api/verifier/sync-projects').send({
         projects,
+        syncSource: 'workspace-sync',
         focusTasks: [focusTasks[0]],
         replaceFocusTasks: true,
       });
@@ -3463,7 +3478,7 @@ describe('v3 migration, idempotency, outcomes, recovery and safe link parsing', 
         weightDeltaKg: null,
       });
 
-      const goalRes = await player.post('/api/goals').send({
+      const goalRes = await vapi.post('/api/verifier/goals').send({
         title: '交付目标',
         category: 'project',
         milestones: [{ title: '上线', rewardAmount: 100 }],
@@ -4046,6 +4061,683 @@ describe('v3 adversarial review regressions', () => {
       expect(bootstrap.stats.realOutcomes.monthlyGrossRevenue).toBe(1000);
     } finally {
       db.close();
+    }
+  });
+});
+
+describe('v4 schema migration and task specs', () => {
+  it('migrates v3 rows in place and preserves their data with safe defaults', () => {
+    const db = new Database(':memory:');
+    try {
+      db.exec(`
+        CREATE TABLE buckets (
+          id TEXT PRIMARY KEY, name TEXT NOT NULL, icon TEXT NOT NULL DEFAULT 'wallet',
+          color TEXT NOT NULL DEFAULT 'amber', balance INTEGER NOT NULL DEFAULT 0,
+          is_default INTEGER NOT NULL DEFAULT 0, sort_order INTEGER NOT NULL DEFAULT 0,
+          archived INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL
+        );
+        CREATE TABLE goals (
+          id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
+          category TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active', color TEXT NOT NULL DEFAULT 'indigo',
+          start_weight REAL, target_weight REAL, current_weight REAL,
+          stabilize_days_required INTEGER NOT NULL DEFAULT 3, sort_order INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL
+        );
+        CREATE TABLE milestones (
+          id TEXT PRIMARY KEY, goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
+          title TEXT NOT NULL, target_value REAL, reward_shards INTEGER NOT NULL DEFAULT 0,
+          reward_amount INTEGER NOT NULL DEFAULT 0, reward_bucket_id TEXT NOT NULL REFERENCES buckets(id),
+          is_major INTEGER NOT NULL DEFAULT 0, completed INTEGER NOT NULL DEFAULT 0,
+          completed_at TEXT, review_status TEXT NOT NULL DEFAULT 'idle', submitted_at TEXT,
+          submission_note TEXT NOT NULL DEFAULT '', evidence_url TEXT NOT NULL DEFAULT '',
+          review_note TEXT NOT NULL DEFAULT '', sort_order INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE actions (
+          id TEXT PRIMARY KEY, goal_id TEXT REFERENCES goals(id) ON DELETE SET NULL, title TEXT NOT NULL,
+          reward_amount INTEGER NOT NULL, bucket_id TEXT NOT NULL REFERENCES buckets(id),
+          max_per_day INTEGER NOT NULL DEFAULT 1, archived INTEGER NOT NULL DEFAULT 0,
+          sort_order INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL
+        );
+        CREATE TABLE focus_tasks (
+          id TEXT PRIMARY KEY, external_id TEXT NOT NULL, project_external_id TEXT, project_title TEXT NOT NULL DEFAULT '',
+          title TEXT NOT NULL, priority_score REAL NOT NULL DEFAULT 0, is_urgent INTEGER NOT NULL DEFAULT 0, due_at TEXT,
+          base_reward_amount INTEGER NOT NULL DEFAULT 0, starter_bonus_amount INTEGER NOT NULL DEFAULT 0,
+          reward_shards INTEGER NOT NULL DEFAULT 0, bucket_id TEXT NOT NULL REFERENCES buckets(id), source TEXT NOT NULL DEFAULT '',
+          reason TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'active', submitted_at TEXT,
+          submission_note TEXT NOT NULL DEFAULT '', evidence_url TEXT NOT NULL DEFAULT '', review_note TEXT NOT NULL DEFAULT '',
+          completed_at TEXT, updated_at TEXT NOT NULL
+        );
+        CREATE TABLE radar_projects (
+          id TEXT PRIMARY KEY, external_id TEXT NOT NULL, title TEXT NOT NULL, category TEXT NOT NULL DEFAULT 'ops',
+          status TEXT NOT NULL DEFAULT 'active', heartbeat_days INTEGER NOT NULL DEFAULT 7,
+          days_since_activity INTEGER NOT NULL DEFAULT 0, health TEXT NOT NULL DEFAULT 'fresh',
+          last_activity_at TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', next_action TEXT NOT NULL DEFAULT '',
+          source_url TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL
+        );
+      `);
+      db.prepare(
+        "INSERT INTO buckets (id, name, created_at) VALUES ('general', '旧综合池', '2026-01-01T00:00:00.000Z')",
+      ).run();
+      db.prepare(
+        "INSERT INTO goals (id, title, category, created_at) VALUES ('old-goal', '旧目标', 'project', '2026-01-01T00:00:00.000Z')",
+      ).run();
+      db.prepare(
+        "INSERT INTO milestones (id, goal_id, title, reward_bucket_id, sort_order) VALUES ('old-milestone', 'old-goal', '旧里程碑', 'general', 0)",
+      ).run();
+      db.prepare(
+        "INSERT INTO actions (id, goal_id, title, reward_amount, bucket_id, created_at) VALUES ('old-action', 'old-goal', '旧行动', 12, 'general', '2026-01-01T00:00:00.000Z')",
+      ).run();
+      db.prepare(
+        "INSERT INTO focus_tasks (id, external_id, title, base_reward_amount, bucket_id, updated_at) VALUES ('old-focus', 'old-ext', '旧重点', 20, 'general', '2026-01-01T00:00:00.000Z')",
+      ).run();
+      db.prepare(
+        "INSERT INTO radar_projects (id, external_id, title, last_activity_at, updated_at) VALUES ('old-radar', 'old-project', '旧项目', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+      ).run();
+
+      migrate(db);
+      migrate(db);
+
+      expect(db.prepare('SELECT * FROM actions WHERE id = ?').get('old-action')).toMatchObject({
+        title: '旧行动',
+        checkin_policy: 'instant',
+        spec_json: '{}',
+        step_progress_date: '',
+        step_progress_json: '[]',
+      });
+      expect(db.prepare('SELECT * FROM focus_tasks WHERE id = ?').get('old-focus')).toMatchObject({
+        title: '旧重点',
+        owner_type: 'human',
+        readiness: 'actionable',
+        spec_json: '{}',
+        step_progress_json: '[]',
+        snoozed_until: null,
+        snooze_count: 0,
+      });
+      expect(db.prepare('SELECT * FROM milestones WHERE id = ?').get('old-milestone')).toMatchObject({
+        title: '旧里程碑',
+        spec_json: '{}',
+      });
+      expect(db.prepare('SELECT * FROM radar_projects WHERE id = ?').get('old-radar')).toMatchObject({
+        title: '旧项目',
+        agent_task_count: 0,
+        human_task_count: 0,
+        needs_clarification_count: 0,
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  it('seeds concrete v4 specs and policies without personal data', async () => {
+    const bs = (await api.get('/api/bootstrap')).body as BootstrapResponse;
+    expect(bs.actions).toHaveLength(3);
+    expect(bs.actions.every((action) => action.spec.instruction?.length)).toBe(true);
+    expect(bs.actions.every((action) => action.spec.steps?.length)).toBe(true);
+    expect(bs.actions.every((action) => action.spec.doneCriteria?.length)).toBe(true);
+    expect(bs.actions.every((action) => action.checkinPolicy === 'instant')).toBe(true);
+    expect(bs.goals.flatMap((goal) => goal.milestones)).toHaveLength(6);
+    expect(
+      bs.goals
+        .flatMap((goal) => goal.milestones)
+        .every((milestone) => milestone.spec.instruction?.length && milestone.spec.steps?.length),
+    ).toBe(true);
+  });
+});
+
+describe('v4 strict referee isolation', () => {
+  it('blocks every player-owned CRUD and direct completion mutation', async () => {
+    const vctx = createTestContext({ verifierApiKey: VERIFIER_KEY });
+    try {
+      const cookie = await login(vctx);
+      const player = authed(vctx, cookie);
+      const blocked = [
+        await player.post('/api/actions').send({ title: 'x', rewardAmount: 1, bucketId: 'general' }),
+        await player.patch('/api/actions/action-morning-move').send({ title: 'x' }),
+        await player.delete('/api/actions/action-morning-move'),
+        await player.post('/api/goals').send({ title: 'x', category: 'project' }),
+        await player.patch('/api/goals/goal-project-demo').send({ title: 'x' }),
+        await player.delete('/api/goals/goal-project-demo'),
+        await player.post('/api/goals/goal-project-demo/milestones').send({ title: 'x' }),
+        await player.patch('/api/milestones/milestone-project-scope').send({ title: 'x' }),
+        await player.delete('/api/milestones/milestone-project-scope'),
+        await player.post('/api/milestones/milestone-project-scope/complete').send({}),
+      ];
+      for (const res of blocked) {
+        expect(res.status).toBe(403);
+        expect(res.body.error).toBe('VERIFIER_REQUIRED');
+      }
+    } finally {
+      vctx.db.close();
+    }
+  });
+
+  it('blocks pending wish weakening and deletion but allows metadata and raises', async () => {
+    const vctx = createTestContext({ verifierApiKey: VERIFIER_KEY });
+    try {
+      const cookie = await login(vctx);
+      const player = authed(vctx, cookie);
+      const created = await player
+        .post('/api/wishes')
+        .send({ title: '大件', price: 100, bucketId: 'general', shardsRequired: 2, coolingHours: 72 });
+      expect(created.status).toBe(200);
+      const wishId = created.body.wish.id as string;
+      const blocked = [
+        await player.patch(`/api/wishes/${wishId}`).send({ price: 99 }),
+        await player.patch(`/api/wishes/${wishId}`).send({ shardsRequired: 1 }),
+        await player.patch(`/api/wishes/${wishId}`).send({ coolingHours: 71 }),
+        await player.patch(`/api/wishes/${wishId}`).send({ coolingUntil: '2026-03-02T05:00:00.000Z' }),
+        await player.delete(`/api/wishes/${wishId}`),
+      ];
+      for (const res of blocked) {
+        expect(res.status).toBe(403);
+        expect(res.body.error).toBe('VERIFIER_REQUIRED');
+      }
+      const allowed = await player
+        .patch(`/api/wishes/${wishId}`)
+        .send({ title: '大件改名', price: 101, shardsRequired: 3, coolingHours: 73 });
+      expect(allowed.status).toBe(200);
+      expect(allowed.body.wish).toMatchObject({ title: '大件改名', price: 101, shardsRequired: 3 });
+    } finally {
+      vctx.db.close();
+    }
+  });
+
+  it('blocks positive-balance archive in all modes and succeeds once balance is zero', async () => {
+    await earnGeneral45(api);
+    const failed = await api.patch('/api/buckets/general').send({ archived: true });
+    expect(failed.status).toBe(409);
+    expect(failed.body.error).toBe('BUCKET_HAS_BALANCE');
+    const moved = await api
+      .post('/api/buckets/transfer')
+      .send({ fromBucketId: 'general', toBucketId: 'tech', amount: 45 });
+    expect(moved.status).toBe(200);
+    const archived = await api.patch('/api/buckets/general').send({ archived: true });
+    expect(archived.status).toBe(200);
+    expect(archived.body.bucket.archived).toBe(true);
+  });
+});
+
+describe('v4 verifier CRUD', () => {
+  it('rejects referee CRUD without a bearer token', async () => {
+    const vctx = createTestContext({ verifierApiKey: VERIFIER_KEY });
+    try {
+      const routes: Array<[string, string]> = [
+        ['post', '/api/verifier/actions'],
+        ['patch', '/api/verifier/actions/action-morning-move'],
+        ['delete', '/api/verifier/actions/action-morning-move'],
+        ['post', '/api/verifier/goals'],
+        ['patch', '/api/verifier/goals/goal-project-demo'],
+        ['delete', '/api/verifier/goals/goal-project-demo'],
+        ['post', '/api/verifier/goals/goal-project-demo/milestones'],
+        ['patch', '/api/verifier/milestones/milestone-project-scope'],
+        ['delete', '/api/verifier/milestones/milestone-project-scope'],
+        ['patch', '/api/verifier/wishes/nope'],
+        ['delete', '/api/verifier/wishes/nope'],
+      ];
+      for (const [method, url] of routes) {
+        const res =
+          method === 'post'
+            ? await request(vctx.app).post(url).send({})
+            : method === 'patch'
+              ? await request(vctx.app).patch(url).send({})
+              : await request(vctx.app).delete(url);
+        expect(res.status).toBe(401);
+        expect(res.body.error).toBe('UNAUTHORIZED');
+      }
+    } finally {
+      vctx.db.close();
+    }
+  });
+
+  it('supports referee actions, goals, milestones, and wish fixes', async () => {
+    const vctx = createTestContext({ verifierApiKey: VERIFIER_KEY });
+    try {
+      const spec: TaskSpec = {
+        instruction: ' 交付一个可验证功能 ',
+        steps: [' 写代码 ', ' 跑测试 '],
+        doneCriteria: ' 测试通过 ',
+        estimateMinutes: 120,
+        proofHint: ' 测试链接 ',
+        contextTag: 'desk',
+        sourceUrl: 'ftp://example.com/invalid',
+      };
+      const action = await request(vctx.app)
+        .post('/api/verifier/actions')
+        .set('Authorization', `Bearer ${VERIFIER_KEY}`)
+        .send({ title: '裁判行动', rewardAmount: 100, bucketId: 'general', checkinPolicy: 'note', spec });
+      expect(action.status).toBe(200);
+      expect(action.body.action.spec).toMatchObject({
+        instruction: '交付一个可验证功能',
+        steps: ['写代码', '跑测试'],
+        doneCriteria: '测试通过',
+        sourceUrl: '',
+      });
+      const actionId = action.body.action.id as string;
+      const patchedAction = await request(vctx.app)
+        .patch(`/api/verifier/actions/${actionId}`)
+        .set('Authorization', `Bearer ${VERIFIER_KEY}`)
+        .send({ rewardAmount: 120, maxPerDay: 2, sortOrder: 9, spec: { ...spec, steps: ['只做一步'] } });
+      expect(patchedAction.status).toBe(200);
+      expect(patchedAction.body.action).toMatchObject({ rewardAmount: 120, maxPerDay: 2, sortOrder: 9 });
+      expect(((
+        await request(vctx.app)
+        .delete(`/api/verifier/actions/${actionId}`)
+        .set('Authorization', `Bearer ${VERIFIER_KEY}`)
+      ).body.bootstrap.actions as ActionItem[]).find((action) => action.id === actionId)!.archived).toBe(true);
+
+      const goal = await request(vctx.app)
+        .post('/api/verifier/goals')
+        .set('Authorization', `Bearer ${VERIFIER_KEY}`)
+        .send({
+          title: '裁判目标',
+          category: 'project',
+          milestones: [{ title: '裁判里程碑', rewardAmount: 50, spec }],
+        });
+      expect(goal.status).toBe(200);
+      const goalId = goal.body.goal.id as string;
+      const milestoneId = goal.body.goal.milestones[0].id as string;
+      const patchedGoal = await request(vctx.app)
+        .patch(`/api/verifier/goals/${goalId}`)
+        .set('Authorization', `Bearer ${VERIFIER_KEY}`)
+        .send({ title: '裁判目标改名' });
+      expect(patchedGoal.status).toBe(200);
+      const patchedMilestone = await request(vctx.app)
+        .patch(`/api/verifier/milestones/${milestoneId}`)
+        .set('Authorization', `Bearer ${VERIFIER_KEY}`)
+        .send({ rewardAmount: 60, spec: { ...spec, contextTag: 'any' } });
+      expect(patchedMilestone.status).toBe(200);
+      expect(patchedMilestone.body.milestone.spec.contextTag).toBe('any');
+      expect((await request(vctx.app)
+        .delete(`/api/verifier/milestones/${milestoneId}`)
+        .set('Authorization', `Bearer ${VERIFIER_KEY}`)).status).toBe(200);
+      expect((await request(vctx.app)
+        .delete(`/api/verifier/goals/${goalId}`)
+        .set('Authorization', `Bearer ${VERIFIER_KEY}`)).status).toBe(200);
+
+      const cookie = await login(vctx);
+      const player = authed(vctx, cookie);
+      const wish = await player
+        .post('/api/wishes')
+        .send({ title: '需修正', price: 100, bucketId: 'general', shardsRequired: 2, coolingHours: 72 });
+      const wishId = wish.body.wish.id as string;
+      const fixed = await request(vctx.app)
+        .patch(`/api/verifier/wishes/${wishId}`)
+        .set('Authorization', `Bearer ${VERIFIER_KEY}`)
+        .send({ price: 80, shardsRequired: 1, coolingHours: 1, coolingUntil: '2026-03-02T05:00:00.000Z' });
+      expect(fixed.status).toBe(200);
+      expect(fixed.body.wish).toMatchObject({ price: 80, shardsRequired: 1, coolingHours: 1 });
+      expect((await request(vctx.app)
+        .delete(`/api/verifier/wishes/${wishId}`)
+        .set('Authorization', `Bearer ${VERIFIER_KEY}`)).status).toBe(200);
+    } finally {
+      vctx.db.close();
+    }
+  });
+});
+
+describe('v4 player task progress and snooze', () => {
+  it('requires notes and persists action step progress with daily reset', async () => {
+    const created = await api.post('/api/actions').send({
+      title: '记录型行动',
+      rewardAmount: 5,
+      bucketId: 'general',
+      checkinPolicy: 'note',
+      spec: { steps: ['第一步', '第二步', '第三步'] },
+    });
+    expect(created.status).toBe(200);
+    const actionId = created.body.action.id as string;
+    const empty = await api.post(`/api/actions/${actionId}/checkin`).send({ note: ' x ' });
+    expect(empty.status).toBe(400);
+    expect(empty.body.error).toBe('NOTE_REQUIRED');
+    expect(empty.body.message).toBe('请简短记录今天具体完成了什么');
+
+    const steps = await api.post(`/api/actions/${actionId}/steps`).send({ completedStepIndexes: [2, 0] });
+    expect(steps.status).toBe(200);
+    expect(steps.body.action.completedStepIndexes).toEqual([0, 2]);
+    expect((await api.get('/api/bootstrap')).body.actions.find((action: ActionItem) => action.id === actionId)!.completedStepIndexes).toEqual([0, 2]);
+
+    ctx.advanceDays(1);
+    expect((await api.get('/api/bootstrap')).body.actions.find((action: ActionItem) => action.id === actionId)!.completedStepIndexes).toEqual([]);
+    const checkin = await api.post(`/api/actions/${actionId}/checkin`).send({ note: '已完成全部步骤' });
+    expect(checkin.status).toBe(200);
+    expect(checkin.body.bootstrap.actions.find((action: ActionItem) => action.id === actionId)!.completedStepIndexes).toEqual([]);
+    const invalid = await api.post(`/api/actions/${actionId}/steps`).send({ completedStepIndexes: [3] });
+    expect(invalid.status).toBe(400);
+  });
+
+  it('supports focus steps, snooze, unsnooze, and protected sync state', async () => {
+    const vctx = createTestContext({ verifierApiKey: VERIFIER_KEY });
+    try {
+      const vapi = verifierApi(vctx);
+      const cookie = await login(vctx);
+      const player = authed(vctx, cookie);
+      const taskSpec = { steps: ['步骤一', '步骤二', '步骤三'] };
+      const synced = await vapi.post('/api/verifier/sync-projects').send({
+        projects: [{
+          externalId: 'v4-project',
+          title: 'V4 项目',
+          category: 'dev',
+          status: 'active',
+          heartbeatDays: 7,
+          lastActivityAt: vctx.getNow().toISOString(),
+        }],
+        syncSource: 'v4-sync',
+        focusTasks: [
+          {
+            externalId: 'v4-pending',
+            projectExternalId: 'v4-project',
+            title: '待验收任务',
+            priorityScore: 90,
+            baseRewardAmount: 20,
+            ownerType: 'agent',
+            readiness: 'needs_clarification',
+            spec: taskSpec,
+          },
+          {
+            externalId: 'v4-completed',
+            projectExternalId: 'v4-project',
+            title: '已完成任务',
+            priorityScore: 80,
+            baseRewardAmount: 20,
+            ownerType: 'human',
+            readiness: 'actionable',
+            spec: taskSpec,
+          },
+          {
+            externalId: 'v4-stale',
+            projectExternalId: 'v4-project',
+            title: '过期任务',
+            priorityScore: 70,
+            baseRewardAmount: 20,
+          },
+        ],
+      });
+      expect(synced.status).toBe(200);
+      const pendingTask = (synced.body.bootstrap.focusTasks as FocusTask[]).find(
+        (task) => task.externalId === 'v4-pending',
+      )!;
+      const completedTask = (synced.body.bootstrap.focusTasks as FocusTask[]).find(
+        (task) => task.externalId === 'v4-completed',
+      )!;
+
+      const steps = await player
+        .post(`/api/focus-tasks/${pendingTask.id}/steps`)
+        .send({ completedStepIndexes: [1, 2] });
+      expect(steps.status).toBe(200);
+      expect(steps.body.focusTask.completedStepIndexes).toEqual([1, 2]);
+      const snoozed = await player
+        .post(`/api/focus-tasks/${pendingTask.id}/snooze`)
+        .send({ hours: 100, reason: '等待资料' });
+      expect(snoozed.status).toBe(200);
+      expect(snoozed.body.focusTask.snoozeCount).toBe(1);
+      expect(snoozed.body.focusTask.snoozedUntil).toBe('2026-03-05T04:00:00.000Z');
+      const unsnoozed = await player.post(`/api/focus-tasks/${pendingTask.id}/unsnooze`).send({});
+      expect(unsnoozed.status).toBe(200);
+      expect(unsnoozed.body.focusTask).toMatchObject({ snoozedUntil: null, snoozeCount: 1 });
+      const snoozedAgain = await player
+        .post(`/api/focus-tasks/${pendingTask.id}/snooze`)
+        .send({ hours: 1 });
+      expect(snoozedAgain.body.focusTask.snoozeCount).toBe(2);
+
+      expect((await player.post(`/api/focus-tasks/${pendingTask.id}/submit`).send({ note: '待审' })).status).toBe(200);
+      expect((await player.post(`/api/focus-tasks/${completedTask.id}/submit`).send({ note: '完成' })).status).toBe(200);
+      expect((await vapi.post(`/api/verifier/focus-tasks/${completedTask.id}/approve`).send({
+        evidenceType: 'log',
+        evidenceSummary: 'verified',
+        splitRelease: false,
+      })).status).toBe(200);
+
+      const resynced = await vapi.post('/api/verifier/sync-projects').send({
+        projects: [{
+          externalId: 'v4-project',
+          title: 'V4 项目更新',
+          category: 'dev',
+          status: 'active',
+          heartbeatDays: 7,
+          lastActivityAt: vctx.getNow().toISOString(),
+        }],
+        syncSource: 'v4-sync',
+        focusTasks: [
+          {
+            externalId: 'v4-pending',
+            projectExternalId: 'v4-project',
+            title: '待验收任务更新',
+            priorityScore: 95,
+            baseRewardAmount: 25,
+            ownerType: 'agent',
+            readiness: 'waiting',
+            spec: { steps: ['新步骤一', '新步骤二'] },
+          },
+          {
+            externalId: 'v4-completed',
+            projectExternalId: 'v4-project',
+            title: '已完成任务更新',
+            priorityScore: 85,
+            baseRewardAmount: 25,
+          },
+        ],
+        replaceFocusTasks: true,
+      });
+      expect(resynced.status).toBe(200);
+      const tasks = resynced.body.bootstrap.focusTasks as FocusTask[];
+      const pending = tasks.find((task) => task.externalId === 'v4-pending')!;
+      expect(pending).toMatchObject({
+        status: 'pending_review',
+        title: '待验收任务更新',
+        completedStepIndexes: [1],
+        snoozeCount: 2,
+      });
+      expect(pending.snoozedUntil).toBe(snoozedAgain.body.focusTask.snoozedUntil);
+      expect(pending.submittedAt).toBeTruthy();
+      expect(tasks.find((task) => task.externalId === 'v4-completed')!.status).toBe('completed');
+      expect(tasks.find((task) => task.externalId === 'v4-stale')!.status).toBe('archived');
+      const project = (resynced.body.bootstrap.radarProjects as RadarProject[]).find(
+        (item) => item.externalId === 'v4-project',
+      )!;
+      expect(project).toMatchObject({ agentTaskCount: 1, humanTaskCount: 1, needsClarificationCount: 0 });
+    } finally {
+      vctx.db.close();
+    }
+  });
+});
+
+describe('v4 bootstrap statistics', () => {
+  it('computes pending review totals and the Shanghai weekly recap', async () => {
+    const now = ctx.getNow();
+    ctx.db.prepare(
+      `INSERT INTO focus_tasks (
+        id, external_id, title, priority_score, base_reward_amount, bucket_id, source, reason,
+        owner_type, readiness, spec_json, step_progress_json, snoozed_until, snooze_count,
+        status, submitted_at, submission_note, evidence_url, review_note, completed_at, updated_at
+      ) VALUES ('stat-focus', 'stat-focus', '统计任务', 1, 0, 'general', 'test', '',
+        'human', 'actionable', '{}', '[]', NULL, 0, 'pending_review', ?, '', '', '', NULL, ?)`,
+    ).run(now.toISOString(), now.toISOString());
+    ctx.db.prepare(
+      `INSERT INTO weight_logs (
+        id, goal_id, log_date, weight_kg, note, created_at, verification_status
+      ) VALUES ('stat-weight-pending', 'goal-weight-demo', '2026-03-03', 74, '', ?, 'pending')`,
+    ).run(now.toISOString());
+    ctx.db.prepare(
+      `INSERT INTO milestones (
+        id, goal_id, title, reward_shards, reward_amount, reward_bucket_id, is_major, completed,
+        completed_at, review_status, submitted_at, submission_note, evidence_url, review_note,
+        spec_json, sort_order
+      ) VALUES ('stat-milestone', 'goal-project-demo', '统计里程碑', 0, 0, 'general', 0, 0,
+        NULL, 'pending_review', ?, '', '', '', '{}', 99)`,
+    ).run(now.toISOString());
+    ctx.db.prepare(
+      `INSERT INTO weight_logs (
+        id, goal_id, log_date, weight_kg, note, created_at, verification_status, verified_at
+      ) VALUES ('stat-weight', 'goal-weight-demo', '2026-03-01', 75, '', ?, 'verified', ?)`,
+    ).run(now.toISOString(), now.toISOString());
+    ctx.db.prepare(
+      `INSERT INTO weight_logs (
+        id, goal_id, log_date, weight_kg, note, created_at, verification_status, verified_at
+      ) VALUES ('stat-weight-2', 'goal-weight-demo', '2026-03-02', 73.5, '', ?, 'verified', ?)`,
+    ).run(now.toISOString(), now.toISOString());
+    ctx.db.prepare(
+      `INSERT INTO revenue_events (id, source, external_id, event_kind, net_revenue, commission_rate, awarded_amount, bucket_id, summary, created_at)
+       VALUES ('stat-revenue', 'stat', 'r', 'revenue', 500, 0.1, 50, 'general', '', ?)`,
+    ).run(now.toISOString());
+    ctx.db.prepare(
+      `INSERT INTO revenue_events (id, source, external_id, event_kind, net_revenue, commission_rate, awarded_amount, bucket_id, summary, created_at)
+       VALUES ('stat-refund', 'stat', 'f', 'refund', 100, 0, 0, NULL, '', ?)`,
+    ).run(now.toISOString());
+    ctx.db.prepare(
+      `INSERT INTO focus_tasks (
+        id, external_id, title, priority_score, base_reward_amount, bucket_id, source, reason,
+        owner_type, readiness, spec_json, step_progress_json, snoozed_until, snooze_count,
+        status, submitted_at, submission_note, evidence_url, review_note, completed_at, updated_at
+      ) VALUES ('stat-delivery', 'stat-delivery', '交付任务', 1, 0, 'general', 'test', '',
+        'human', 'actionable', '{}', '[]', NULL, 0, 'completed', NULL, '', '', '', ?, ?)`,
+    ).run(now.toISOString(), now.toISOString());
+    ctx.db.prepare(
+      "UPDATE milestones SET completed = 1, completed_at = ? WHERE id = 'milestone-project-scope'",
+    ).run(now.toISOString());
+    ctx.db.prepare(
+      `INSERT INTO wishes (id, title, wish_type, price, bucket_id, shards_required, cooling_hours, cooling_until, status, resisted_at, created_at)
+       VALUES ('stat-wish', '统计心愿', 'item', 120, 'general', 0, 0, ?, 'resisted', ?, ?)`,
+    ).run(now.toISOString(), now.toISOString(), now.toISOString());
+    expect((await api.post('/api/actions/action-morning-move/checkin').send({})).status).toBe(200);
+
+    const bs = (await api.get('/api/bootstrap')).body as BootstrapResponse;
+    expect(bs.stats.pendingReviewSummary).toEqual({
+      total: 3,
+      focusTasks: 1,
+      milestones: 1,
+      weightLogs: 1,
+    });
+    expect(bs.stats.weeklyRecap).toEqual({
+      weekKey: '2026-W10',
+      verifiedRevenue: 400,
+      verifiedDeliveries: 2,
+      weightDeltaKg: -1.5,
+      resistedAmount: 120,
+      resistedCount: 1,
+      activeDays: 1,
+    });
+  });
+
+  it('enforces evidence check-in policy, step-progress state guards, safe URLs, partial sync preservation, and true weekly weight baseline', async () => {
+    const vctx = createTestContext({ verifierApiKey: VERIFIER_KEY });
+    try {
+      const vapi = verifierApi(vctx);
+      const cookie = await login(vctx);
+      const player = authed(vctx, cookie);
+
+      // 1. Evidence policy requires a valid public evidenceUrl (2-char note alone is rejected)
+      const evAct = await vapi.post('/api/verifier/actions').send({
+        title: '发布实证任务',
+        rewardAmount: 20,
+        bucketId: 'general',
+        checkinPolicy: 'evidence',
+        spec: {
+          steps: ['步骤一', '步骤二'],
+          sourceUrl: 'http://user:pass@127.0.0.1:8080/internal',
+        },
+      });
+      expect(evAct.status).toBe(200);
+      expect(evAct.body.action.spec.sourceUrl).toBe('');
+      const actId = evAct.body.action.id as string;
+
+      expect((await player.post(`/api/actions/${actId}/checkin`).send({ note: 'ok' })).status).toBe(400);
+      expect(
+        (await player.post(`/api/actions/${actId}/checkin`).send({ note: 'ok', evidenceUrl: 'http://127.0.0.1/secret' })).status,
+      ).toBe(400);
+      const longNote = '详'.repeat(499);
+      const okCheckin = await player
+        .post(`/api/actions/${actId}/checkin`)
+        .send({ note: longNote, evidenceUrl: 'https://example.com/post/1' });
+      expect(okCheckin.status).toBe(200);
+      expect(okCheckin.body.checkin.note).toContain('https://example.com/post/1');
+      // Restricted suffixes (.local/.internal/.lan) are also rejected by link parser even if DNS resolves publicly
+      const localSuffixParse = await player.post('/api/wishes/parse-link').send({ textOrUrl: 'http://service.internal/item' });
+      expect(localSuffixParse.status).toBe(400);
+
+      // 2. Step progress cannot be mutated on archived actions or submitted/completed focus tasks
+      expect(
+        (await request(vctx.app).delete(`/api/verifier/actions/${actId}`).set('Authorization', `Bearer ${VERIFIER_KEY}`)).status,
+      ).toBe(200);
+      expect((await player.post(`/api/actions/${actId}/steps`).send({ completedStepIndexes: [0] })).status).toBe(409);
+
+      const sync1 = await vapi.post('/api/verifier/sync-projects').send({
+        projects: [{
+          externalId: 'p1-proj',
+          title: 'P1 校验项目',
+          category: 'dev',
+          status: 'active',
+          heartbeatDays: 3,
+          lastActivityAt: vctx.getNow().toISOString(),
+          sourceUrl: 'http://localhost:3999/issues/1',
+          agentTaskCount: 4,
+          humanTaskCount: 1,
+          needsClarificationCount: 2,
+        }],
+        syncSource: 'p1-sync',
+        focusTasks: [{
+          externalId: 'p1-agent-task',
+          projectExternalId: 'p1-proj',
+          title: 'AI 后台任务',
+          priorityScore: 50,
+          baseRewardAmount: 10,
+          ownerType: 'agent',
+          readiness: 'waiting',
+          spec: { instruction: '保持路由与规格', steps: ['第一步'], sourceUrl: 'http://192.168.1.5/admin' },
+        }],
+      });
+      expect(sync1.status).toBe(200);
+      const proj1 = (sync1.body.bootstrap.radarProjects as RadarProject[]).find((p) => p.externalId === 'p1-proj')!;
+      expect(proj1.sourceUrl).toBe('');
+      expect(proj1).toMatchObject({ agentTaskCount: 4, humanTaskCount: 1, needsClarificationCount: 2 });
+
+      const task1 = (sync1.body.bootstrap.focusTasks as FocusTask[]).find((t) => t.externalId === 'p1-agent-task')!;
+      expect(task1.spec.sourceUrl).toBe('');
+
+      // 3. Partial sync preserves existing ownerType, readiness, and spec when omitted
+      const sync2 = await vapi.post('/api/verifier/sync-projects').send({
+        projects: [{
+          externalId: 'p1-proj',
+          title: 'P1 校验项目',
+          category: 'dev',
+          status: 'active',
+          heartbeatDays: 3,
+          lastActivityAt: vctx.getNow().toISOString(),
+          agentTaskCount: 4,
+          humanTaskCount: 1,
+          needsClarificationCount: 2,
+        }],
+        syncSource: 'p1-sync',
+        focusTasks: [{
+          externalId: 'p1-agent-task',
+          projectExternalId: 'p1-proj',
+          title: 'AI 后台任务（部分更新）',
+          priorityScore: 55,
+          baseRewardAmount: 10,
+        }],
+      });
+      expect(sync2.status).toBe(200);
+      const task2 = (sync2.body.bootstrap.focusTasks as FocusTask[]).find((t) => t.externalId === 'p1-agent-task')!;
+      expect(task2.ownerType).toBe('agent');
+      expect(task2.readiness).toBe('waiting');
+      expect(task2.spec.instruction).toBe('保持路由与规格');
+
+      // Submitted focus task rejects /steps mutation
+      expect((await player.post(`/api/focus-tasks/${task2.id}/submit`).send({ note: '提交' })).status).toBe(200);
+      expect((await player.post(`/api/focus-tasks/${task2.id}/steps`).send({ completedStepIndexes: [0] })).status).toBe(409);
+
+      // 4. Weekly weight recap uses the latest verified weight BEFORE week start, not oldest historical weight
+      const nowIso = vctx.getNow().toISOString();
+      vctx.db.prepare(
+        `INSERT INTO weight_logs (id, goal_id, log_date, weight_kg, note, created_at, verification_status, verified_at)
+         VALUES ('w-old', 'goal-weight-demo', '2026-01-10', 85.0, '', ?, 'verified', ?),
+                ('w-pre-week', 'goal-weight-demo', '2026-03-01', 76.0, '', ?, 'verified', ?),
+                ('w-in-week', 'goal-weight-demo', '2026-03-02', 75.2, '', ?, 'verified', ?)`,
+      ).run(nowIso, nowIso, nowIso, nowIso, nowIso, nowIso);
+      const bs = (await player.get('/api/bootstrap')).body as BootstrapResponse;
+      // Week 2026-W10 starts 2026-03-02; baseline is 2026-03-01 (76.0), NOT 2026-01-10 (85.0)
+      expect(bs.stats.weeklyRecap.weightDeltaKg).toBe(-0.8);
+    } finally {
+      vctx.db.close();
     }
   });
 });

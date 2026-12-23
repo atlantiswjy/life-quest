@@ -329,6 +329,7 @@ function WishCard({
   onRate?: (rating: ReflectionRating) => void;
 }) {
   const { data } = useApp();
+  const verifierEnabled = data.verifierEnabled;
   const bucket = bucketById(data.buckets, wish.bucketId);
   const coolingLeft = new Date(wish.coolingUntil).getTime() - now;
   const cooling = coolingLeft > 0;
@@ -386,6 +387,16 @@ function WishCard({
             <p className="mt-2 flex items-center gap-1.5 text-sm font-semibold text-sky-600 dark:text-sky-300">
               <Clock size={14} aria-hidden /> 冷静中 · 还剩 {formatRemaining(coolingLeft)}
             </p>
+            {!affordable && (
+              <p className="mt-1 text-xs font-medium text-stone-500 dark:text-slate-400">
+                {[
+                  bucketShortfall > 0 ? `还差 ${yuan(bucketShortfall)}` : "",
+                  shardShortfall > 0 ? `差 ${shardShortfall} 枚碎片` : "",
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
+              </p>
+            )}
             <div className="mt-2 flex gap-2">
               <button type="button" className="btn-soft flex-1 whitespace-nowrap px-3" disabled>
                 冷静期未满
@@ -406,7 +417,10 @@ function WishCard({
             <p className={cn("mt-2 text-sm font-semibold", affordable ? "text-emerald-600 dark:text-emerald-300" : "text-stone-500 dark:text-slate-400")}>
               {affordable
                 ? "额度与碎片已就位"
-                : [bucketShortfall > 0 ? `额度还差 ${yuan(bucketShortfall)}` : "", shardShortfall > 0 ? `碎片还差 ${shardShortfall} 枚` : ""]
+                : [
+                    bucketShortfall > 0 ? `还差 ${yuan(bucketShortfall)}` : "",
+                    shardShortfall > 0 ? `差 ${shardShortfall} 枚碎片` : "",
+                  ]
                     .filter(Boolean)
                     .join(" · ")}
             </p>
@@ -487,6 +501,15 @@ function WishCard({
             <button type="button" className="btn-ghost h-8 rounded-full px-2.5 text-xs" onClick={() => onPanel({ kind: "edit", wish })}>
               <Pencil size={13} aria-hidden /> 编辑
             </button>
+            {!verifierEnabled && (
+              <button type="button" className="btn-ghost h-8 rounded-full px-2.5 text-xs text-rose-500 dark:text-rose-300" onClick={() => onPanel({ kind: "delete", wish })}>
+                <Trash2 size={13} aria-hidden /> 删除
+              </button>
+            )}
+          </div>
+        )}
+        {variant !== "pending" && (
+          <div className="mt-2 flex justify-end gap-1">
             <button type="button" className="btn-ghost h-8 rounded-full px-2.5 text-xs text-rose-500 dark:text-rose-300" onClick={() => onPanel({ kind: "delete", wish })}>
               <Trash2 size={13} aria-hidden /> 删除
             </button>

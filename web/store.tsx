@@ -103,6 +103,21 @@ export const emptyStats: GameStats = {
     worthItRatePct: null,
     pendingReflectionCount: 0,
   },
+  pendingReviewSummary: {
+    total: 0,
+    focusTasks: 0,
+    milestones: 0,
+    weightLogs: 0,
+  },
+  weeklyRecap: {
+    weekKey: "",
+    verifiedRevenue: 0,
+    verifiedDeliveries: 0,
+    weightDeltaKg: null,
+    resistedAmount: 0,
+    resistedCount: 0,
+    activeDays: 0,
+  },
   redemptionFreezeUntil: null,
   recentActivity: [],
 };

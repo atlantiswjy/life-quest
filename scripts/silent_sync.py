@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
-"""Silent read-only workspace and project radar sync for Life Quest v3."""
+"""Silent read-only workspace and project radar sync for Life Quest v4."""
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import ipaddress
 import json
 import os
+import re
 import subprocess
 import sys
 import urllib.error
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from common import (
     DEFAULT_OUTBOX_PATH,
@@ -29,13 +32,146 @@ from common import (
 )
 
 
-SYNC_SOURCE = "silent-sync-v3"
+SYNC_SOURCE = "silent-sync-v4"
 DEFAULT_HEARTBEAT_DAYS = 30
 
+READINESS_SCORES = {"actionable": 60, "waiting": 0}
+PRIORITY_SCORES = {"urgent": 30, "high": 20, "medium": 10, "low": 0}
 
-def run_sync_command(script: str, command: str) -> Any:
+SECTION_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s*(.+?)\s*#*\s*$")
+BOLD_HEADING_RE = re.compile(r"^\s*(?:\*\*|__)(.+?)(?:\*\*|__)\s*[:：]?\s*$")
+LIST_ITEM_RE = re.compile(
+    r"^\s*(?:[-*+•·]|[（(]\d+[）)]|\d+[.)、]|第\s*\d+\s*步\s*[:：、.]?)\s*(.+?)\s*$"
+)
+
+UNINFORMATIVE_TERMS = (
+    "无",
+    "暂无",
+    "没有",
+    "待补充",
+    "待完善",
+    "待定",
+    "待明确",
+    "无描述",
+    "暂无描述",
+    "略",
+    "同上",
+    "todo",
+    "tbd",
+    "n/a",
+    "none",
+)
+UNINFORMATIVE_PREFIXES = ("待补充", "待完善", "待定", "待明确", "暂无", "没有", "无描述", "暂无描述")
+VAGUE_TITLE_PHRASES = (
+    "待定",
+    "待补充",
+    "待明确",
+    "待处理",
+    "未定",
+    "未命名",
+    "新任务",
+    "新事项",
+    "项目进展",
+    "处理一下",
+    "看一下",
+    "跟进一下",
+    "优化一下",
+    "搞一下",
+    "弄一下",
+    "todo",
+    "tbd",
+)
+BARE_GENERIC_TITLES = {"处理", "修复", "优化", "更新", "检查", "跟进", "整理", "看看", "等待", "取得"}
+ACTION_HINTS = (
+    "修复",
+    "实现",
+    "填写",
+    "填入",
+    "核对",
+    "恢复",
+    "确认",
+    "选择",
+    "补填",
+    "双击",
+    "重启",
+    "实名认证",
+    "配置",
+    "安装",
+    "更新",
+    "整理",
+    "检查",
+    "联系",
+    "购买",
+    "提交",
+    "上传",
+    "下载",
+    "部署",
+    "测试",
+    "验证",
+    "开通",
+    "申请",
+    "完成",
+    "处理",
+    "准备",
+    "查看",
+    "阅读",
+    "发送",
+    "支付",
+    "注册",
+    "绑定",
+    "设置",
+    "登录",
+    "取得",
+    "等待",
+    "授权",
+    "比较",
+    "对比",
+    "导出",
+    "导入",
+    "清理",
+    "备份",
+    "升级",
+    "写",
+    "update",
+    "fill",
+    "check",
+    "restart",
+    "verify",
+    "confirm",
+    "select",
+    "install",
+    "configure",
+    "fix",
+    "complete",
+    "send",
+    "upload",
+    "download",
+    "review",
+    "submit",
+    "contact",
+    "buy",
+    "pay",
+    "register",
+    "bind",
+    "login",
+    "authorize",
+)
+EXTERNAL_WAIT_PATTERNS = (
+    re.compile(r"取得[^。！？\n]{0,24}(?:授权|许可|批准|审批|认证|资质|材料|凭证)"),
+    re.compile(r"等待[^。！？\n]{0,24}提供"),
+    re.compile(r"等待对方"),
+    re.compile(r"等待第三方"),
+    re.compile(r"外部依赖"),
+    re.compile(r"第三方[^。！？\n]{0,24}(?:交付|提供|回复|确认|审核|审批|发货|授权)"),
+    re.compile(r"待(?:对方|第三方|供应商|客户|外部)[^。！？\n]{0,24}(?:提供|交付|回复|确认|审批|审核|授权|发货|反馈)"),
+    re.compile(r"等待[^。！？\n]{0,24}(?:交付|授权|审批|审核|发货|回复|材料|文件|资料|结果|密钥|账号|权限|付款|打款)"),
+    re.compile(r"(?:材料|文件|授权|物料|设备|密钥|权限)[^。！？\n]{0,12}(?:未到位|未提供|未取得|未交付)"),
+)
+
+
+def run_sync_command(script: str, command: str, *args: str) -> Any:
     process = subprocess.run(
-        [sys.executable, "-X", "utf8", script, command],
+        [sys.executable, "-X", "utf8", script, command, *args],
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -91,6 +227,28 @@ def board_project_list(response: Any) -> list[dict[str, Any]]:
     return [item for item in raw if isinstance(item, dict)] if isinstance(raw, list) else []
 
 
+def issue_list(response: Any) -> list[dict[str, Any]]:
+    if isinstance(response, list):
+        raw = response
+    elif isinstance(response, dict):
+        raw = response.get("issues", response.get("data", []))
+    else:
+        raw = []
+    return [item for item in raw if isinstance(item, dict)] if isinstance(raw, list) else []
+
+
+def load_open_issues_status(sync_script: str) -> tuple[list[dict[str, Any]], bool]:
+    try:
+        return issue_list(run_sync_command(sync_script, "list-issues", "--open-only")), True
+    except (OSError, subprocess.SubprocessError, RuntimeError):
+        return [], False
+
+
+def load_open_issues(sync_script: str) -> list[dict[str, Any]]:
+    issues, _available = load_open_issues_status(sync_script)
+    return issues
+
+
 def normalize_title(value: Any) -> str:
     return " ".join(str(value or "").casefold().split())
 
@@ -115,6 +273,452 @@ def _safe_datetime(value: Any) -> datetime | None:
         return parsed.astimezone(timezone.utc)
     except ValueError:
         return None
+
+
+def _clean_inline(value: Any) -> str:
+    text = str(value or "")
+    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", text)
+    text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"[*_`~]+", "", text)
+    text = re.sub(
+        r"^\s*(?:[-+•·]|[（(]\d+[）)]|\d+[.)、]|第\s*\d+\s*步\s*[:：、.]?)\s*(?:\[[ xX]\]\s*)?",
+        "",
+        text,
+    )
+    text = re.sub(r"^\s*\[[ xX]\]\s*", "", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text.strip(" \t\r\n-—:：;；。")
+
+
+def _compact_text(value: Any) -> str:
+    return re.sub(r"[\s\W_]+", "", str(value or "").casefold(), flags=re.UNICODE)
+
+
+def _is_uninformative_compact(compact: str) -> bool:
+    if not compact:
+        return True
+    if compact in UNINFORMATIVE_TERMS:
+        return True
+    return any(
+        compact.startswith(prefix) and len(compact) <= len(prefix) + 6
+        for prefix in UNINFORMATIVE_PREFIXES
+    )
+
+
+def _is_uninformative_text(value: Any) -> bool:
+    cleaned = _clean_inline(value)
+    compact = _compact_text(cleaned)
+    return _is_uninformative_compact(compact)
+
+
+def _is_uninformative_description(description: Any) -> bool:
+    raw = str(description or "").replace("\r\n", "\n").replace("\r", "\n")
+    meaningful_lines: list[str] = []
+    for line in raw.split("\n"):
+        if SECTION_HEADING_RE.match(line):
+            continue
+        bold_match = BOLD_HEADING_RE.match(line)
+        if bold_match:
+            continue
+        cleaned = _clean_inline(line)
+        if cleaned:
+            meaningful_lines.append(cleaned)
+    if not meaningful_lines:
+        return True
+    compact = _compact_text("".join(meaningful_lines))
+    return _is_uninformative_compact(compact)
+
+
+def _section_kind(heading: str) -> str:
+    normalized = heading.casefold()
+    if any(
+        keyword in normalized
+        for keyword in ("验收标准", "验收条件", "完成标准", "完成条件", "definition of done", "acceptance criteria", "验收")
+    ):
+        return "done"
+    if any(
+        keyword in normalized
+        for keyword in ("下一步", "后续步骤", "执行步骤", "操作步骤", "行动步骤", "待办", "步骤", "next step", "next steps", "todo")
+    ):
+        return "next"
+    return ""
+
+
+def _description_sections(description: str) -> list[tuple[str, list[str]]]:
+    sections: list[tuple[str, list[str]]] = []
+    heading = ""
+    lines: list[str] = []
+    for raw_line in description.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        heading_match = SECTION_HEADING_RE.match(raw_line)
+        bold_match = BOLD_HEADING_RE.match(raw_line) if not heading_match else None
+        if heading_match or (bold_match and _section_kind(_clean_inline(bold_match.group(1)))):
+            if heading or any(line.strip() for line in lines):
+                sections.append((heading, lines))
+            heading = _clean_inline((heading_match or bold_match).group(1))
+            lines = []
+        else:
+            lines.append(raw_line)
+    if heading or any(line.strip() for line in lines):
+        sections.append((heading, lines))
+    return sections
+
+
+def _section_lines(lines: list[str]) -> list[str]:
+    cleaned_lines: list[str] = []
+    for raw_line in lines:
+        if SECTION_HEADING_RE.match(raw_line):
+            continue
+        bold_match = BOLD_HEADING_RE.match(raw_line)
+        if bold_match and _section_kind(_clean_inline(bold_match.group(1))):
+            continue
+        cleaned = _clean_inline(raw_line)
+        if cleaned and not _is_uninformative_text(cleaned):
+            cleaned_lines.append(cleaned)
+    return cleaned_lines
+
+
+def _dedupe_items(items: list[str], limit: int = 3) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        cleaned = _clean_inline(item)
+        if not cleaned or _is_uninformative_text(cleaned):
+            continue
+        key = normalize_title(cleaned)
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(cleaned[:180].rstrip())
+        if len(result) >= limit:
+            break
+    return result
+
+
+def _list_items(lines: list[str]) -> list[str]:
+    items: list[str] = []
+    for raw_line in lines:
+        if SECTION_HEADING_RE.match(raw_line):
+            continue
+        bold_match = BOLD_HEADING_RE.match(raw_line)
+        if bold_match and _section_kind(_clean_inline(bold_match.group(1))):
+            continue
+        match = LIST_ITEM_RE.match(raw_line)
+        if match:
+            cleaned = _clean_inline(match.group(1))
+            if cleaned and not _is_uninformative_text(cleaned):
+                items.append(cleaned)
+    return items
+
+
+def _has_action_hint(value: str) -> bool:
+    lower = value.casefold()
+    return any(hint in lower for hint in ACTION_HINTS)
+
+
+def _sentences(lines: list[str]) -> list[str]:
+    sentences: list[str] = []
+    for raw_line in lines:
+        if SECTION_HEADING_RE.match(raw_line) or LIST_ITEM_RE.match(raw_line):
+            continue
+        bold_match = BOLD_HEADING_RE.match(raw_line)
+        if bold_match and _section_kind(_clean_inline(bold_match.group(1))):
+            continue
+        for part in re.split(r"[。！？!?；;]", raw_line):
+            cleaned = _clean_inline(part)
+            if cleaned and not _is_uninformative_text(cleaned):
+                sentences.append(cleaned)
+    return sentences
+
+
+def _extract_steps(description: str, title: str) -> list[str]:
+    sections = _description_sections(description)
+    next_lines: list[str] = []
+    done_lines: list[str] = []
+    non_done_lines: list[str] = []
+    for heading, lines in sections:
+        kind = _section_kind(heading)
+        cleaned_lines = _section_lines(lines)
+        if kind == "next":
+            next_lines.extend(cleaned_lines)
+        elif kind == "done":
+            done_lines.extend(cleaned_lines)
+        else:
+            non_done_lines.extend(lines)
+
+    steps = _dedupe_items(next_lines, limit=3)
+    if not steps:
+        for item in _list_items(non_done_lines):
+            if normalize_title(item) not in {normalize_title(step) for step in steps}:
+                steps.append(item)
+            if len(steps) >= 3:
+                break
+    if not steps:
+        sentence_candidates = _sentences(non_done_lines)
+        actionable_sentences = [sentence for sentence in sentence_candidates if _has_action_hint(sentence)]
+        for sentence in actionable_sentences + sentence_candidates:
+            if normalize_title(sentence) not in {normalize_title(step) for step in steps}:
+                steps.append(sentence)
+            if len(steps) >= 3:
+                break
+    if not steps:
+        steps = _dedupe_items(done_lines, limit=3)
+    steps = _dedupe_items(steps, limit=3)
+    if steps:
+        return steps
+    return _dedupe_items([title], limit=1)
+
+
+def _extract_done_criteria(description: str, title: str) -> str:
+    sections = _description_sections(description)
+    done_parts: list[str] = []
+    for heading, lines in sections:
+        if _section_kind(heading) == "done":
+            done_parts.extend(_section_lines(lines))
+    if not done_parts:
+        for raw_line in description.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+            match = re.match(r"^\s*(?:验收标准|验收条件|完成标准|完成条件)\s*[:：]\s*(.+)$", raw_line)
+            if match:
+                cleaned = _clean_inline(match.group(1))
+                if cleaned and not _is_uninformative_text(cleaned):
+                    done_parts.append(cleaned)
+    if done_parts:
+        return "；".join(_dedupe_items(done_parts, limit=5))[:500].rstrip()
+
+    sentences = _sentences(description.replace("\r\n", "\n").replace("\r", "\n").split("\n"))
+    for sentence in sentences:
+        if normalize_title(sentence) != normalize_title(title):
+            return f"完成「{title}」：{sentence}"[:500].rstrip()
+    return f"完成「{title}」并确认结果生效"[:500].rstrip()
+
+
+def _external_block_reason(title: str, description: str) -> str:
+    text = f"{title}\n{description}"
+    for pattern in EXTERNAL_WAIT_PATTERNS:
+        match = pattern.search(text)
+        if not match:
+            continue
+        line_start = text.rfind("\n", 0, match.start()) + 1
+        line_end = text.find("\n", match.end())
+        if line_end < 0:
+            line_end = len(text)
+        line = text[line_start:line_end]
+        fragment = match.group(0)
+        for part in re.split(r"[。！？!?；;]", line):
+            if fragment in part:
+                cleaned = _clean_inline(part)
+                if cleaned:
+                    return cleaned[:240].rstrip()
+        cleaned = _clean_inline(line) or _clean_inline(fragment)
+        if cleaned:
+            return cleaned[:240].rstrip()
+    return ""
+
+
+def _is_vague_issue(title: str, description: str) -> bool:
+    if not _is_uninformative_description(description):
+        return False
+    clean_title = _clean_inline(title)
+    lower = clean_title.casefold()
+    if not clean_title:
+        return True
+    if any(phrase in lower for phrase in VAGUE_TITLE_PHRASES):
+        return True
+    if clean_title in BARE_GENERIC_TITLES:
+        return True
+    if len(clean_title) <= 3 and not _has_action_hint(clean_title):
+        return True
+    return False
+
+
+def _issue_readiness(title: str, description: str) -> tuple[str, str]:
+    blocked_reason = _external_block_reason(title, description)
+    if blocked_reason:
+        return "waiting", blocked_reason
+    if _is_vague_issue(title, description):
+        return "needs_clarification", ""
+    return "actionable", ""
+
+
+def _issue_priority(issue: dict[str, Any]) -> str:
+    raw = str(issue.get("priority") or "medium").strip().casefold()
+    return raw if raw in PRIORITY_SCORES else "medium"
+
+
+def _recency_bonus(issue: dict[str, Any], now: datetime) -> int:
+    updated_at = _safe_datetime(issue.get("updated_at") or issue.get("updatedAt"))
+    if updated_at is None:
+        return 0
+    age_days = max(0, int((now - updated_at).total_seconds() // 86400))
+    if age_days <= 1:
+        return 2
+    if age_days <= 7:
+        return 1
+    return 0
+
+
+def _issue_updated_timestamp(issue: dict[str, Any]) -> float:
+    updated_at = _safe_datetime(issue.get("updated_at") or issue.get("updatedAt"))
+    return updated_at.timestamp() if updated_at else 0.0
+
+
+def _http_url(value: Any) -> str:
+    url = str(value or "").strip()
+    if not url:
+        return ""
+    parsed = urlparse(url)
+    if parsed.scheme.casefold() not in ("http", "https") or not parsed.netloc:
+        return ""
+    if parsed.username or parsed.password:
+        return ""
+    host = (parsed.hostname or "").strip().casefold()
+    if not host or host == "localhost" or host.endswith((".localhost", ".local", ".internal", ".lan", ".home.arpa")):
+        return ""
+    try:
+        ip_obj = ipaddress.ip_address(host)
+        if not ip_obj.is_global:
+            return ""
+    except ValueError:
+        pass
+    return url
+
+
+def _context_tag(category: str, title: str, description: str) -> str:
+    text = f"{title}\n{description}".casefold()
+    life_terms = (
+        "生活",
+        "家庭",
+        "体重",
+        "健康",
+        "医院",
+        "药",
+        "买菜",
+        "购物",
+        "缴费",
+        "水电",
+        "燃气",
+        "房租",
+        "做饭",
+        "运动",
+        "睡眠",
+        "家务",
+        "账单",
+        "银行",
+        "保险",
+        "快递",
+        "理财",
+        "预算",
+    )
+    if category == "life" or any(term in text for term in life_terms):
+        return "life"
+    if category in ("dev", "ops", "creative"):
+        return "desk"
+    return "any"
+
+
+def _project_issue_list(
+    project: dict[str, Any],
+    matched: dict[str, Any] | None,
+    issues: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    project_id = ""
+    if matched:
+        project_id = str(matched.get("id") or matched.get("project_id") or "").strip()
+    if not project_id:
+        project_id = str(project.get("id") or project.get("project_id") or "").strip()
+    title = normalize_title(project.get("title") or project.get("name"))
+    result: list[dict[str, Any]] = []
+    for issue in issues:
+        issue_project_id = str(issue.get("project_id") or "").strip()
+        issue_project_title = normalize_title(issue.get("project_title"))
+        if project_id and issue_project_id:
+            if issue_project_id == project_id:
+                result.append(issue)
+            continue
+        if title and issue_project_title and issue_project_title == title:
+            result.append(issue)
+    return result
+
+
+def _build_focus_task(
+    issue: dict[str, Any],
+    *,
+    project_title: str,
+    project_external_id: str,
+    category: str,
+    thread_boost: int,
+    thread_matched: bool,
+    now: datetime,
+) -> dict[str, Any] | None:
+    issue_id = str(issue.get("id") or issue.get("identifier") or "").strip()
+    identifier = str(issue.get("identifier") or "").strip()
+    if not issue_id:
+        return None
+    raw_title = str(issue.get("title") or "").strip()
+    clean_title = _clean_inline(raw_title) or identifier or issue_id
+    description = str(issue.get("description") or "")
+    readiness, blocked_reason = _issue_readiness(raw_title, description)
+    if readiness == "needs_clarification":
+        return None
+
+    priority = _issue_priority(issue)
+    steps = _extract_steps(description, clean_title)
+    done_criteria = _extract_done_criteria(description, clean_title)
+    instruction = steps[0] if steps else clean_title
+    source_url = _http_url(issue.get("url"))
+    spec: dict[str, Any] = {
+        "instruction": instruction,
+        "steps": steps,
+        "doneCriteria": done_criteria,
+        "estimateMinutes": min(90, max(10, len(steps) * 10)),
+        "proofHint": (
+            f"提交时附上 {identifier} 的结果说明或截图"
+            if identifier
+            else "提交时附上结果说明或截图"
+        ),
+        "contextTag": _context_tag(category, clean_title, description),
+    }
+    if identifier:
+        spec["sourceRef"] = identifier
+    if source_url:
+        spec["sourceUrl"] = source_url
+    if readiness == "waiting":
+        spec["blockedReason"] = blocked_reason or clean_title
+
+    priority_score = (
+        READINESS_SCORES[readiness]
+        + PRIORITY_SCORES[priority]
+        + max(0, min(35, int(thread_boost))) // 5
+        + _recency_bonus(issue, now)
+    )
+    is_urgent = readiness == "actionable" and priority == "urgent"
+    base_reward = 80 if category == "ops" or priority == "urgent" else 60
+    starter_bonus = 15 if is_urgent else 0
+    due_at = _safe_datetime(issue.get("due_date"))
+    if readiness == "waiting":
+        reason = f"外部依赖待解除：{spec['blockedReason']}"
+    else:
+        reason = "当前可立即执行的人工事项"
+    if thread_matched:
+        reason = f"近期有活跃会话关联；{reason}"
+
+    return {
+        "externalId": f"focus:issue:{issue_id}",
+        "projectExternalId": project_external_id,
+        "projectTitle": project_title,
+        "title": clean_title,
+        "priorityScore": priority_score,
+        "isUrgent": is_urgent,
+        "dueAt": due_at.isoformat() if due_at else None,
+        "baseRewardAmount": base_reward,
+        "starterBonusAmount": starter_bonus,
+        "rewardShards": 1 if base_reward >= 80 else 0,
+        "bucketId": "tech" if category in ("ops", "dev") else "general",
+        "source": SYNC_SOURCE,
+        "reason": reason,
+        "ownerType": "human",
+        "readiness": readiness,
+        "spec": spec,
+    }
 
 
 def latest_repo_activity_iso(paths: list[str]) -> str | None:
@@ -297,13 +901,21 @@ def _thread_boost(project: dict[str, Any], threads: list[dict[str, Any]]) -> tup
     return min(35, boost), urgent, matched
 
 
-def build_payload(board: Any, list_response: Any, threads: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+def build_payload(
+    board: Any,
+    list_response: Any,
+    threads: list[dict[str, Any]] | None = None,
+    issues: Any = None,
+    *,
+    issues_available: bool = True,
+) -> dict[str, Any]:
     threads = threads or []
     now = datetime.now(timezone.utc)
     fallback_activity = (now - timedelta(days=30)).isoformat()
     lookup = _project_lookup(project_list(list_response))
+    issue_items = issue_list(issues)
     radar_projects: list[dict[str, Any]] = []
-    focus_candidates: list[dict[str, Any]] = []
+    focus_entries: list[tuple[int, float, dict[str, Any]]] = []
 
     for project in board_project_list(board):
         title = str(project.get("title") or project.get("name") or "").strip()
@@ -313,13 +925,6 @@ def build_payload(board: Any, list_response: Any, threads: list[dict[str, Any]] 
         local_paths = [str(path) for path in (project.get("local_paths") or project.get("localPaths") or []) if str(path).strip()]
         category, heartbeat = classify_project(title)
         status = map_status(str(project.get("status") or "active"))
-        by_status = project.get("by_status") or project.get("byStatus") or {}
-        backlog = int(by_status.get("backlog") or 0)
-        todo = int(by_status.get("todo") or 0)
-        in_progress = int(by_status.get("in_progress") or by_status.get("inProgress") or 0)
-        blocked = int(by_status.get("blocked") or 0)
-        in_review = int(by_status.get("in_review") or by_status.get("inReview") or 0)
-        open_count = backlog + todo + in_progress + in_review
 
         local_activity = latest_repo_activity_iso(local_paths)
         updated_at = matched.get("updated_at") or matched.get("updatedAt") if matched else None
@@ -330,28 +935,86 @@ def build_payload(board: Any, list_response: Any, threads: list[dict[str, Any]] 
         if last_activity_dt is None:
             last_activity_dt = now - timedelta(days=30)
             last_activity = last_activity_dt.isoformat()
-        days_idle = max(0, int((now - last_activity_dt).total_seconds() // 86400))
-
-        summary_parts: list[str] = []
-        if in_review:
-            summary_parts.append(f"{in_review} 项待验收")
-        if in_progress or todo:
-            summary_parts.append(f"{in_progress + todo} 项进行中")
-        if backlog:
-            summary_parts.append(f"{backlog} 项待办")
-        if blocked:
-            summary_parts.append(f"{blocked} 项待拍板")
-        summary = " · ".join(summary_parts) if summary_parts else "暂无积压事项"
-
-        next_action = ""
-        if in_review:
-            next_action = f"验收并收口「{title}」待审核事项"
-        elif in_progress or todo:
-            next_action = f"推进「{title}」当前进行中的任务"
-        elif backlog and status == "active":
-            next_action = f"启动「{title}」15 分钟最小一步"
 
         external_id = _stable_external_id(project, matched)
+        thread_boost, _thread_urgent, thread_matched = _thread_boost(project, threads)
+        project_issues = _project_issue_list(project, matched, issue_items)
+        human_issues: list[dict[str, Any]] = []
+        agent_issues: list[dict[str, Any]] = []
+        other_issues: list[dict[str, Any]] = []
+        for issue in project_issues:
+            assignee_type = str(issue.get("assignee_type") or "").strip().casefold()
+            if assignee_type == "member":
+                human_issues.append(issue)
+            elif assignee_type == "agent":
+                agent_issues.append(issue)
+            else:
+                other_issues.append(issue)
+
+        needs_clarification_count = 0
+        concrete_entries: list[tuple[int, float, str]] = []
+        clarification_entries: list[tuple[int, float, str]] = []
+        agent_entries: list[tuple[int, float, str]] = []
+        other_entries: list[tuple[int, float, str]] = []
+
+        for issue in human_issues:
+            raw_title = str(issue.get("title") or "").strip()
+            clean_title = _clean_inline(raw_title) or str(issue.get("identifier") or issue.get("id") or "").strip()
+            description = str(issue.get("description") or "")
+            readiness, _blocked_reason = _issue_readiness(raw_title, description)
+            priority = _issue_priority(issue)
+            base_score = PRIORITY_SCORES[priority] + thread_boost // 5 + _recency_bonus(issue, now)
+            if readiness == "needs_clarification":
+                needs_clarification_count += 1
+                clarification_entries.append((base_score, _issue_updated_timestamp(issue), clean_title))
+                continue
+            candidate = _build_focus_task(
+                issue,
+                project_title=title,
+                project_external_id=external_id,
+                category=category,
+                thread_boost=thread_boost,
+                thread_matched=thread_matched,
+                now=now,
+            )
+            if candidate is None:
+                continue
+            focus_entries.append((candidate["priorityScore"], _issue_updated_timestamp(issue), candidate))
+            concrete_entries.append(
+                (candidate["priorityScore"], _issue_updated_timestamp(issue), candidate["title"])
+            )
+
+        for issue in agent_issues:
+            clean_title = _clean_inline(issue.get("title")) or str(issue.get("identifier") or issue.get("id") or "").strip()
+            if not clean_title:
+                continue
+            priority = _issue_priority(issue)
+            score = PRIORITY_SCORES[priority] + thread_boost // 5 + _recency_bonus(issue, now)
+            agent_entries.append((score, _issue_updated_timestamp(issue), clean_title))
+
+        for issue in other_issues:
+            clean_title = _clean_inline(issue.get("title")) or str(issue.get("identifier") or issue.get("id") or "").strip()
+            if not clean_title:
+                continue
+            priority = _issue_priority(issue)
+            score = PRIORITY_SCORES[priority] + thread_boost // 5 + _recency_bonus(issue, now)
+            other_entries.append((score, _issue_updated_timestamp(issue), clean_title))
+
+        top_title = ""
+        for entries in (concrete_entries, clarification_entries, agent_entries, other_entries):
+            if entries:
+                top_title = max(entries, key=lambda entry: (entry[0], entry[1]))[2]
+                break
+
+        summary_parts: list[str] = []
+        if human_issues:
+            summary_parts.append(f"{len(human_issues)} 项人工待办")
+        if agent_issues:
+            summary_parts.append(f"{len(agent_issues)} 项 Agent 处理中")
+        if needs_clarification_count:
+            summary_parts.append(f"{needs_clarification_count} 项待澄清")
+        summary = " · ".join(summary_parts) if summary_parts else "暂无开放事项"
+
         radar_projects.append(
             {
                 "externalId": external_id,
@@ -361,66 +1024,24 @@ def build_payload(board: Any, list_response: Any, threads: list[dict[str, Any]] 
                 "heartbeatDays": heartbeat,
                 "lastActivityAt": last_activity,
                 "summary": summary,
-                "nextAction": next_action,
-                "sourceUrl": str(
+                "nextAction": top_title,
+                "sourceUrl": _http_url(
                     project.get("sourceUrl")
                     or project.get("source_url")
                     or (matched.get("sourceUrl") if matched else "")
                     or ""
                 ),
+                "agentTaskCount": len(agent_issues),
+                "humanTaskCount": len(human_issues),
+                "needsClarificationCount": needs_clarification_count,
             }
         )
 
-        if status == "active" and open_count > 0:
-            thread_boost, thread_urgent, thread_matched = _thread_boost(project, threads)
-            is_urgent = (
-                category == "ops"
-                or in_review > 0
-                or (days_idle >= heartbeat and open_count > 0)
-                or thread_urgent
-            )
-            score = 50
-            if category == "ops":
-                score += 22
-            if in_review:
-                score += 18
-            if in_progress + todo:
-                score += 12
-            if days_idle >= heartbeat:
-                score += min(15, days_idle * 2)
-            score += thread_boost
-            base_reward = 80 if category == "ops" else 60
-            starter_bonus = 15 if is_urgent else 0
-            reason = (
-                f"已静置 {days_idle} 天，先推 15 分钟最小一步"
-                if days_idle >= heartbeat
-                else summary
-            )
-            if thread_matched:
-                reason = f"近期有活跃会话关联；{reason}"
-            focus_candidates.append(
-                {
-                    "externalId": f"focus:{external_id}",
-                    "projectExternalId": external_id,
-                    "projectTitle": title,
-                    "title": next_action or f"Advance {title}",
-                    "priorityScore": min(100, score),
-                    "isUrgent": is_urgent,
-                    "dueAt": None,
-                    "baseRewardAmount": base_reward,
-                    "starterBonusAmount": starter_bonus,
-                    "rewardShards": 1 if base_reward >= 80 else 0,
-                    "bucketId": "tech" if category in ("ops", "dev") else "general",
-                    "source": SYNC_SOURCE,
-                    "reason": reason,
-                }
-            )
-
-    focus_candidates.sort(key=lambda item: (-item["priorityScore"], item["title"]))
+    focus_entries.sort(key=lambda entry: (-entry[0], -entry[1], entry[2]["title"].casefold()))
     return {
         "projects": radar_projects,
-        "focusTasks": focus_candidates[:3],
-        "replaceFocusTasks": True,
+        "focusTasks": [entry[2] for entry in focus_entries[:6]],
+        "replaceFocusTasks": bool(issues_available),
         "syncSource": SYNC_SOURCE,
     }
 
@@ -485,11 +1106,18 @@ def main() -> int:
     try:
         list_response = run_sync_command(sync_script, "list-projects")
         board = run_sync_command(sync_script, "board-summary")
+        issues, issues_available = load_open_issues_status(sync_script)
         threads = read_t3_threads(
             threads_dir=os.environ.get("T3_THREADS_DIR"),
             state_json=os.environ.get("T3_STATE_JSON"),
         )
-        payload = build_payload(board, list_response, threads)
+        payload = build_payload(
+            board,
+            list_response,
+            threads,
+            issues,
+            issues_available=issues_available,
+        )
     except Exception as error:
         _record_sync_result(False, sync_state_path)
         print(f"failed to build sync payload: {error}", file=sys.stderr)

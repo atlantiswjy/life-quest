@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS milestones (
   submission_note TEXT NOT NULL DEFAULT '',
   evidence_url TEXT NOT NULL DEFAULT '',
   review_note TEXT NOT NULL DEFAULT '',
+  spec_json TEXT NOT NULL DEFAULT '{}',
   sort_order INTEGER NOT NULL DEFAULT 0
 );
 
@@ -77,6 +78,10 @@ CREATE TABLE IF NOT EXISTS actions (
   reward_amount INTEGER NOT NULL CHECK (reward_amount >= 0),
   bucket_id TEXT NOT NULL REFERENCES buckets(id),
   max_per_day INTEGER NOT NULL DEFAULT 1 CHECK (max_per_day >= 1),
+  checkin_policy TEXT NOT NULL DEFAULT 'instant',
+  spec_json TEXT NOT NULL DEFAULT '{}',
+  step_progress_date TEXT NOT NULL DEFAULT '',
+  step_progress_json TEXT NOT NULL DEFAULT '[]',
   archived INTEGER NOT NULL DEFAULT 0,
   sort_order INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL
@@ -162,6 +167,12 @@ CREATE TABLE IF NOT EXISTS focus_tasks (
   bucket_id TEXT NOT NULL REFERENCES buckets(id),
   source TEXT NOT NULL DEFAULT '',
   reason TEXT NOT NULL DEFAULT '',
+  owner_type TEXT NOT NULL DEFAULT 'human',
+  readiness TEXT NOT NULL DEFAULT 'actionable',
+  spec_json TEXT NOT NULL DEFAULT '{}',
+  step_progress_json TEXT NOT NULL DEFAULT '[]',
+  snoozed_until TEXT,
+  snooze_count INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'pending_review', 'completed', 'archived')),
   submitted_at TEXT,
   submission_note TEXT NOT NULL DEFAULT '',
@@ -184,6 +195,9 @@ CREATE TABLE IF NOT EXISTS radar_projects (
   summary TEXT NOT NULL DEFAULT '',
   next_action TEXT NOT NULL DEFAULT '',
   source_url TEXT NOT NULL DEFAULT '',
+  agent_task_count INTEGER NOT NULL DEFAULT 0,
+  human_task_count INTEGER NOT NULL DEFAULT 0,
+  needs_clarification_count INTEGER NOT NULL DEFAULT 0,
   updated_at TEXT NOT NULL
 );
 
@@ -360,6 +374,7 @@ export function migrate(db: Db): void {
   ensureColumn(db, 'milestones', 'submission_note', "submission_note TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'milestones', 'evidence_url', "evidence_url TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'milestones', 'review_note', "review_note TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, 'milestones', 'spec_json', "spec_json TEXT NOT NULL DEFAULT '{}'");
   ensureColumn(db, 'weight_logs', 'photo_path', 'photo_path TEXT');
   ensureColumn(db, 'weight_logs', 'photo_sha256', 'photo_sha256 TEXT');
   ensureColumn(db, 'weight_logs', 'photo_mime', 'photo_mime TEXT');
@@ -371,6 +386,24 @@ export function migrate(db: Db): void {
   ensureColumn(db, 'wishes', 'reflection_note', "reflection_note TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'wishes', 'reflected_at', 'reflected_at TEXT');
   ensureColumn(db, 'untracked_spends', 'external_id', 'external_id TEXT');
+  ensureColumn(db, 'actions', 'checkin_policy', "checkin_policy TEXT NOT NULL DEFAULT 'instant'");
+  ensureColumn(db, 'actions', 'spec_json', "spec_json TEXT NOT NULL DEFAULT '{}'");
+  ensureColumn(db, 'actions', 'step_progress_date', "step_progress_date TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, 'actions', 'step_progress_json', "step_progress_json TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn(db, 'focus_tasks', 'owner_type', "owner_type TEXT NOT NULL DEFAULT 'human'");
+  ensureColumn(db, 'focus_tasks', 'readiness', "readiness TEXT NOT NULL DEFAULT 'actionable'");
+  ensureColumn(db, 'focus_tasks', 'spec_json', "spec_json TEXT NOT NULL DEFAULT '{}'");
+  ensureColumn(db, 'focus_tasks', 'step_progress_json', "step_progress_json TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn(db, 'focus_tasks', 'snoozed_until', 'snoozed_until TEXT');
+  ensureColumn(db, 'focus_tasks', 'snooze_count', 'snooze_count INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(db, 'radar_projects', 'agent_task_count', 'agent_task_count INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(db, 'radar_projects', 'human_task_count', 'human_task_count INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(
+    db,
+    'radar_projects',
+    'needs_clarification_count',
+    'needs_clarification_count INTEGER NOT NULL DEFAULT 0',
+  );
   migrateLedgerTypes(db);
   migrateRevenueEventsSchema(db);
   backfillLegacyLedgerRevenue(db);
@@ -437,10 +470,10 @@ export function seedDefaults(db: Db, now: Date = new Date()): boolean {
     "INSERT INTO goals (id, title, description, category, status, color, start_weight, target_weight, current_weight, stabilize_days_required, sort_order, created_at) VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?)",
   );
   const insertMilestone = db.prepare(
-    'INSERT INTO milestones (id, goal_id, title, target_value, reward_shards, reward_amount, reward_bucket_id, is_major, completed, completed_at, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?)',
+    "INSERT INTO milestones (id, goal_id, title, target_value, reward_shards, reward_amount, reward_bucket_id, is_major, completed, completed_at, spec_json, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)",
   );
   const insertAction = db.prepare(
-    'INSERT INTO actions (id, goal_id, title, reward_amount, bucket_id, max_per_day, archived, sort_order, created_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)',
+    'INSERT INTO actions (id, goal_id, title, reward_amount, bucket_id, max_per_day, checkin_policy, spec_json, step_progress_date, step_progress_json, archived, sort_order, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, \'\', \'[]\', 0, ?, ?)',
   );
 
   const run = db.transaction(() => {
@@ -462,9 +495,17 @@ export function seedDefaults(db: Db, now: Date = new Date()): boolean {
       0,
       createdAt,
     );
-    insertMilestone.run('milestone-weight-72', 'goal-weight-demo', '阶段一：稳定在 72kg', 72, 1, 100, 'general', 0, 0);
-    insertMilestone.run('milestone-weight-70', 'goal-weight-demo', '阶段二：稳定在 70kg', 70, 2, 150, 'general', 0, 1);
-    insertMilestone.run('milestone-weight-68', 'goal-weight-demo', '阶段三：稳定在 68kg', 68, 3, 200, 'general', 1, 2);
+    const weightSpec = JSON.stringify({
+      instruction: '连续三天早晨空腹称重并记录。',
+      steps: ['睡前准备体重秤', '晨起空腹称重', '记录体重与照片'],
+      doneCriteria: '三天体重均不超过阶段目标。',
+      estimateMinutes: 5,
+      proofHint: '提交连续三天的称重记录。',
+      contextTag: 'life',
+    });
+    insertMilestone.run('milestone-weight-72', 'goal-weight-demo', '阶段一：稳定在 72kg', 72, 1, 100, 'general', 0, weightSpec, 0);
+    insertMilestone.run('milestone-weight-70', 'goal-weight-demo', '阶段二：稳定在 70kg', 70, 2, 150, 'general', 0, weightSpec, 1);
+    insertMilestone.run('milestone-weight-68', 'goal-weight-demo', '阶段三：稳定在 68kg', 68, 3, 200, 'general', 1, weightSpec, 2);
 
     insertGoal.run(
       'goal-project-demo',
@@ -479,13 +520,121 @@ export function seedDefaults(db: Db, now: Date = new Date()): boolean {
       1,
       createdAt,
     );
-    insertMilestone.run('milestone-project-scope', 'goal-project-demo', '明确目标与范围', null, 1, 80, 'general', 0, 0);
-    insertMilestone.run('milestone-project-build', 'goal-project-demo', '完成核心功能开发', null, 2, 100, 'general', 0, 1);
-    insertMilestone.run('milestone-project-launch', 'goal-project-demo', '上线并复盘', null, 3, 200, 'general', 1, 2);
+    insertMilestone.run(
+      'milestone-project-scope',
+      'goal-project-demo',
+      '明确目标与范围',
+      null,
+      1,
+      80,
+      'general',
+      0,
+      JSON.stringify({
+        instruction: '写出一页目标范围和边界。',
+        steps: ['列出目标', '列出不做的事项', '确认验收标准'],
+        doneCriteria: '范围说明已完成且边界清晰。',
+        estimateMinutes: 60,
+        proofHint: '提交范围说明链接或摘要。',
+        contextTag: 'desk',
+      }),
+      0,
+    );
+    insertMilestone.run(
+      'milestone-project-build',
+      'goal-project-demo',
+      '完成核心功能开发',
+      null,
+      2,
+      100,
+      'general',
+      0,
+      JSON.stringify({
+        instruction: '完成核心功能并通过验收。',
+        steps: ['实现功能', '补充测试', '完成自测'],
+        doneCriteria: '核心功能可用且测试通过。',
+        estimateMinutes: 240,
+        proofHint: '提交测试结果或演示链接。',
+        contextTag: 'desk',
+      }),
+      1,
+    );
+    insertMilestone.run(
+      'milestone-project-launch',
+      'goal-project-demo',
+      '上线并复盘',
+      null,
+      3,
+      200,
+      'general',
+      1,
+      JSON.stringify({
+        instruction: '完成上线并输出复盘。',
+        steps: ['执行上线检查', '发布', '整理复盘'],
+        doneCriteria: '功能已上线且有复盘记录。',
+        estimateMinutes: 90,
+        proofHint: '提交上线链接和复盘摘要。',
+        contextTag: 'any',
+      }),
+      2,
+    );
 
-    insertAction.run('action-morning-move', 'goal-weight-demo', '晨间运动 30 分钟', 15, 'general', 1, 0, createdAt);
-    insertAction.run('action-core-project', 'goal-project-demo', '推进核心项目 1 小时', 15, 'general', 2, 1, createdAt);
-    insertAction.run('action-healthy-meal', 'goal-weight-demo', '健康饮食打卡', 10, 'lifestyle', 2, 2, createdAt);
+    insertAction.run(
+      'action-morning-move',
+      'goal-weight-demo',
+      '晨间运动 30 分钟',
+      15,
+      'general',
+      1,
+      'instant',
+      JSON.stringify({
+        instruction: '完成 30 分钟晨间运动。',
+        steps: ['热身 5 分钟', '主训练 20 分钟', '放松 5 分钟'],
+        doneCriteria: '完成 30 分钟且身体无不适。',
+        estimateMinutes: 30,
+        proofHint: '记录运动内容或强度。',
+        contextTag: 'life',
+      }),
+      0,
+      createdAt,
+    );
+    insertAction.run(
+      'action-core-project',
+      'goal-project-demo',
+      '推进核心项目 1 小时',
+      15,
+      'general',
+      2,
+      'instant',
+      JSON.stringify({
+        instruction: '推进核心项目至少 1 小时。',
+        steps: ['写下一个具体任务', '专注执行 1 小时', '记录完成结果'],
+        doneCriteria: '完成一个可验证的项目任务。',
+        estimateMinutes: 60,
+        proofHint: '记录推进的任务编号。',
+        contextTag: 'desk',
+      }),
+      1,
+      createdAt,
+    );
+    insertAction.run(
+      'action-healthy-meal',
+      'goal-weight-demo',
+      '健康饮食打卡',
+      10,
+      'lifestyle',
+      2,
+      'instant',
+      JSON.stringify({
+        instruction: '完成一餐健康饮食记录。',
+        steps: ['拍照记录餐食', '写下主要食材'],
+        doneCriteria: '记录一餐内容且分量适度。',
+        estimateMinutes: 5,
+        proofHint: '记录餐食内容或感受。',
+        contextTag: 'life',
+      }),
+      2,
+      createdAt,
+    );
   });
 
   run();

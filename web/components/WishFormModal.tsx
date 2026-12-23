@@ -25,6 +25,7 @@ export function WishFormModal({ wish, onClose }: { wish?: WishItem; onClose: () 
   const [parsing, setParsing] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const locked = Boolean(wish) && data.verifierEnabled && wish?.status === "pending";
 
   const parsedPrice = parseAmount(price);
 
@@ -37,7 +38,9 @@ export function WishFormModal({ wish, onClose }: { wish?: WishItem; onClose: () 
       const result = await rest.parseWishLink(text);
       if (result.title) setTitle(result.title);
       if (typeof result.price === "number" && Number.isFinite(result.price)) {
-        setPrice(String(Math.round(result.price)));
+        const parsed = Math.round(result.price);
+        // A pending wish under referee mode must never get cheaper by re-parsing a link.
+        if (!locked || !wish || parsed >= wish.price) setPrice(String(parsed));
         if (!wish) setCoolingHours(String(defaultCoolingHours(Math.round(result.price))));
       }
       if (result.imageUrl) setImageUrl(result.imageUrl);
@@ -59,6 +62,11 @@ export function WishFormModal({ wish, onClose }: { wish?: WishItem; onClose: () 
     if (priceValue === null || priceValue < 0) return setError("请输入有效的价格");
     if (shards === null) return setError("碎片数需为非负整数");
     if (hours === null) return setError("冷静期需为非负整数（小时）");
+    if (locked && wish) {
+      if (priceValue < wish.price) return setError("冷静期内不能调低价格，如填错请让我帮你改");
+      if (shards < wish.shardsRequired) return setError("冷静期内不能调低所需碎片，如填错请让我帮你改");
+      if (hours < wish.coolingHours) return setError("冷静期内不能缩短冷静期，如填错请让我帮你改");
+    }
     setBusy(true);
     setError(null);
     try {
@@ -143,7 +151,7 @@ export function WishFormModal({ wish, onClose }: { wish?: WishItem; onClose: () 
             <TextInput
               type="number"
               inputMode="numeric"
-              min={0}
+              min={locked && wish ? wish.price : 0}
               step={1}
               value={price}
               onChange={(event) => {
@@ -157,13 +165,18 @@ export function WishFormModal({ wish, onClose }: { wish?: WishItem; onClose: () 
             <TextInput
               type="number"
               inputMode="numeric"
-              min={0}
+              min={locked && wish ? wish.shardsRequired : 0}
               step={1}
               value={shardsRequired}
               onChange={(event) => setShardsRequired(event.target.value)}
             />
           </Field>
         </div>
+        {locked && (
+          <p className="rounded-xl bg-stone-100/80 px-3 py-2 text-xs leading-relaxed text-stone-500 dark:bg-slate-800/60 dark:text-slate-400">
+            冷静期内不能调低价格或缩短冷静期，如填错请让我帮你改
+          </p>
+        )}
         <Field label="使用额度池">
           <select value={bucketId} onChange={(event) => setBucketId(event.target.value)} className="input">
             {buckets.map((bucket: Bucket) => (
@@ -176,7 +189,9 @@ export function WishFormModal({ wish, onClose }: { wish?: WishItem; onClose: () 
         <Field
           label="冷静期（小时）"
           hint={
-            wish
+            locked
+              ? "冷静期内不能缩短原冷静期"
+              : wish
               ? "为防止绕过冷静期，无法缩短原冷静期"
               : `默认 ${defaultCoolingHours(parsedPrice ?? 0)} 小时（满 ¥500 为 168 小时）`
           }
@@ -184,7 +199,7 @@ export function WishFormModal({ wish, onClose }: { wish?: WishItem; onClose: () 
           <TextInput
             type="number"
             inputMode="numeric"
-            min={wish ? wish.coolingHours : 0}
+            min={locked && wish ? wish.coolingHours : 0}
             step={1}
             value={coolingHours}
             onChange={(event) => setCoolingHours(event.target.value)}

@@ -1,4 +1,5 @@
 import type {
+  ActionItem,
   AuthStatusResponse,
   BootstrapResponse,
   CheckinMutationResponse,
@@ -105,8 +106,35 @@ export const exportApi = {
 
 export const rest = {
   bootstrap: () => api.get<BootstrapResponse>("/api/bootstrap"),
-  checkin: (actionId: string, body: { date?: string; note?: string } = {}) =>
-    api.post<CheckinMutationResponse>(`/api/actions/${encodeURIComponent(actionId)}/checkin`, body),
+  checkin: (actionId: string, body: { date?: string; note?: string; evidenceUrl?: string } = {}) => {
+    const payload: { date?: string; note?: string; evidenceUrl?: string } = {};
+    if (body.date) payload.date = body.date;
+    const note = typeof body.note === "string" ? body.note.trim() : "";
+    if (note) payload.note = note;
+    const evidenceUrl = typeof body.evidenceUrl === "string" ? body.evidenceUrl.trim() : "";
+    if (evidenceUrl) payload.evidenceUrl = evidenceUrl;
+    return api.post<CheckinMutationResponse>(`/api/actions/${encodeURIComponent(actionId)}/checkin`, payload);
+  },
+  saveActionSteps: (actionId: string, completedStepIndexes: number[]) =>
+    api.post<{ action: ActionItem; bootstrap: BootstrapResponse }>(
+      `/api/actions/${encodeURIComponent(actionId)}/steps`,
+      { completedStepIndexes: [...completedStepIndexes] },
+    ),
+  saveFocusTaskSteps: (taskId: string, completedStepIndexes: number[]) =>
+    api.post<{ focusTask: FocusTask; bootstrap: BootstrapResponse }>(
+      `/api/focus-tasks/${encodeURIComponent(taskId)}/steps`,
+      { completedStepIndexes: [...completedStepIndexes] },
+    ),
+  snoozeFocusTask: (taskId: string, payload: { hours?: number; reason?: string } = {}) =>
+    api.post<{ focusTask: FocusTask; bootstrap: BootstrapResponse }>(
+      `/api/focus-tasks/${encodeURIComponent(taskId)}/snooze`,
+      payload,
+    ),
+  unsnoozeFocusTask: (taskId: string) =>
+    api.post<{ focusTask: FocusTask; bootstrap: BootstrapResponse }>(
+      `/api/focus-tasks/${encodeURIComponent(taskId)}/unsnooze`,
+      {},
+    ),
   undoCheckin: (checkinId: string) => api.delete<{ ok: true; bootstrap: BootstrapResponse }>(
     `/api/checkins/${encodeURIComponent(checkinId)}`,
   ),

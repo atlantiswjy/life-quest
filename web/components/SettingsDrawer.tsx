@@ -7,7 +7,9 @@ import { useApp, useTheme, type ThemeMode } from "../store";
 import { bucketColorClass, bucketName, BucketIcon, cn, formatDateTimeLabel, sortByOrder, yuan } from "../utils";
 import { ActionFormModal } from "./ActionFormModal";
 import { BucketFormModal } from "./BucketFormModal";
-import { Field, TextInput } from "./Field";
+import { CopyPromptButton } from "./CopyPromptButton";
+import { ConfirmDialog } from "./ConfirmDialog";
+import { TextInput } from "./Field";
 import { Segmented } from "./Segmented";
 
 type Section = "buckets" | "actions" | "ledger";
@@ -17,6 +19,14 @@ const THEME_OPTIONS: Array<{ value: ThemeMode; label: string; icon: typeof Sun }
   { value: "light", label: "浅色", icon: Sun },
   { value: "dark", label: "深色", icon: Moon },
 ];
+
+const ACTION_PROMPT = "我想新增或调整日常行动：【填内容】，帮我定具体步骤、过关标准和奖励额度";
+
+const CHECKIN_POLICY_LABELS: Record<ActionItem["checkinPolicy"], string> = {
+  instant: "一键打卡",
+  note: "写一句说明",
+  evidence: "需要说明和凭证",
+};
 
 export function SettingsDrawer({ onClose }: { onClose: () => void }) {
   const { data, setBootstrap, toast, notifyError, auth, setAuth } = useApp();
@@ -252,9 +262,19 @@ export function SettingsDrawer({ onClose }: { onClose: () => void }) {
                     </button>
                   ) : (
                     !bucket.isDefault && (
-                      <button type="button" className="btn-ghost size-8 rounded-full px-0" onClick={() => archiveBucket(bucket)} disabled={busyId === bucket.id} aria-label="隐藏额度池">
-                        <Archive size={14} />
-                      </button>
+                      bucket.balance > 0 ? (
+                        <span
+                          className="grid size-8 place-items-center rounded-full text-stone-300 dark:text-slate-600"
+                          title="需先划转余额"
+                          aria-label="需先划转余额"
+                        >
+                          <Archive size={14} />
+                        </span>
+                      ) : (
+                        <button type="button" className="btn-ghost size-8 rounded-full px-0" onClick={() => archiveBucket(bucket)} disabled={busyId === bucket.id} aria-label="隐藏额度池">
+                          <Archive size={14} />
+                        </button>
+                      )
                     )
                   )}
                 </div>
@@ -270,40 +290,90 @@ export function SettingsDrawer({ onClose }: { onClose: () => void }) {
 
           {section === "actions" && (
             <div className="space-y-2">
-              {actions.length === 0 && <p className="px-1 py-4 text-sm text-stone-500 dark:text-slate-400">暂无行动</p>}
-              {actions.map((action) => (
-                <div key={action.id} className="flex items-center gap-3 rounded-2xl border border-stone-200/70 bg-white px-3 py-2.5 dark:border-slate-700/60 dark:bg-slate-800/60">
-                  <div className="min-w-0 flex-1">
-                    <p className="truncate text-sm font-semibold">{action.title}</p>
-                    <p className="tnum text-xs text-stone-500 dark:text-slate-400">
-                      +{yuan(action.rewardAmount)} · {bucketName(data.buckets, action.bucketId)} · 每日 {action.maxPerDay} 次
-                    </p>
-                  </div>
-                  <button type="button" className="btn-ghost size-8 rounded-full px-0" onClick={() => setActionModal({ action })} aria-label="编辑行动">
-                    <Pencil size={14} />
-                  </button>
-                  <button type="button" className="btn-ghost size-8 rounded-full px-0 text-rose-500 dark:text-rose-300" onClick={() => setConfirmArchiveAction(action)} aria-label="归档行动">
-                    <Archive size={14} />
-                  </button>
-                </div>
-              ))}
-              <button type="button" className="btn-soft w-full" onClick={() => setActionModal({ action: undefined })}>
-                <Plus size={16} aria-hidden /> 新建行动
-              </button>
-              {archivedActions.length > 0 && (
+              {data.verifierEnabled ? (
                 <>
-                  <button type="button" onClick={() => setShowArchivedActions((current) => !current)} className="flex w-full items-center justify-between px-1 py-2 text-xs font-semibold text-stone-500 dark:text-slate-400">
-                    <span>已归档行动 · {archivedActions.length}</span>
-                    {showArchivedActions ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-                  </button>
-                  {showArchivedActions && archivedActions.map((action) => (
-                    <div key={action.id} className="flex items-center gap-3 rounded-2xl border border-dashed border-stone-300 px-3 py-2 dark:border-slate-600">
-                      <p className="min-w-0 flex-1 truncate text-sm text-stone-500 line-through dark:text-slate-400">{action.title}</p>
-                      <button type="button" className="btn-ghost size-8 rounded-full px-0" onClick={() => restoreAction(action)} disabled={busyId === action.id} aria-label="恢复行动">
-                        <ArchiveRestore size={14} />
+                  <p className="px-1 text-xs leading-relaxed text-stone-500 dark:text-slate-400">
+                    行动与奖励由顾问统一制定，想新增或调整直接跟我说
+                  </p>
+                  {actions.length === 0 && <p className="px-1 py-4 text-sm text-stone-500 dark:text-slate-400">暂无行动</p>}
+                  {actions.map((action) => {
+                    const steps = action.spec?.steps ?? [];
+                    return (
+                      <div key={action.id} className="rounded-2xl border border-stone-200/70 bg-white px-3 py-2.5 dark:border-slate-700/60 dark:bg-slate-800/60">
+                        <p className="truncate text-sm font-semibold">{action.title}</p>
+                        <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                          <span className="chip bg-stone-100 text-stone-600 dark:bg-slate-700/70 dark:text-slate-300">
+                            {CHECKIN_POLICY_LABELS[action.checkinPolicy] ?? "一键打卡"}
+                          </span>
+                          <span className="chip bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300">
+                            +{yuan(action.rewardAmount)}
+                          </span>
+                          <span className="tnum text-xs text-stone-500 dark:text-slate-400">
+                            {bucketName(data.buckets, action.bucketId)} · 每日 {action.maxPerDay} 次
+                          </span>
+                        </div>
+                        {action.spec?.instruction && (
+                          <p className="mt-1.5 text-xs leading-relaxed text-stone-500 dark:text-slate-400">
+                            {action.spec.instruction}
+                          </p>
+                        )}
+                        {steps.length > 0 && (
+                          <ol className="mt-1.5 list-decimal space-y-0.5 pl-4 text-xs text-stone-500 dark:text-slate-400">
+                            {steps.map((step, index) => (
+                              <li key={index}>{step}</li>
+                            ))}
+                          </ol>
+                        )}
+                        {action.spec?.doneCriteria && (
+                          <p className="mt-1 text-[11px] text-stone-400 dark:text-slate-500">
+                            过关标准：{action.spec.doneCriteria}
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })}
+                  <div className="px-1 pt-1">
+                    <CopyPromptButton text={ACTION_PROMPT} label="发给我新增或调整行动" className="text-amber-600 dark:text-amber-300" />
+                  </div>
+                </>
+              ) : (
+                <>
+                  {actions.length === 0 && <p className="px-1 py-4 text-sm text-stone-500 dark:text-slate-400">暂无行动</p>}
+                  {actions.map((action) => (
+                    <div key={action.id} className="flex items-center gap-3 rounded-2xl border border-stone-200/70 bg-white px-3 py-2.5 dark:border-slate-700/60 dark:bg-slate-800/60">
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-sm font-semibold">{action.title}</p>
+                        <p className="tnum text-xs text-stone-500 dark:text-slate-400">
+                          +{yuan(action.rewardAmount)} · {bucketName(data.buckets, action.bucketId)} · 每日 {action.maxPerDay} 次
+                        </p>
+                      </div>
+                      <button type="button" className="btn-ghost size-8 rounded-full px-0" onClick={() => setActionModal({ action })} aria-label="编辑行动">
+                        <Pencil size={14} />
+                      </button>
+                      <button type="button" className="btn-ghost size-8 rounded-full px-0 text-rose-500 dark:text-rose-300" onClick={() => setConfirmArchiveAction(action)} aria-label="归档行动">
+                        <Archive size={14} />
                       </button>
                     </div>
                   ))}
+                  <button type="button" className="btn-soft w-full" onClick={() => setActionModal({ action: undefined })}>
+                    <Plus size={16} aria-hidden /> 新建行动
+                  </button>
+                  {archivedActions.length > 0 && (
+                    <>
+                      <button type="button" onClick={() => setShowArchivedActions((current) => !current)} className="flex w-full items-center justify-between px-1 py-2 text-xs font-semibold text-stone-500 dark:text-slate-400">
+                        <span>已归档行动 · {archivedActions.length}</span>
+                        {showArchivedActions ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                      </button>
+                      {showArchivedActions && archivedActions.map((action) => (
+                        <div key={action.id} className="flex items-center gap-3 rounded-2xl border border-dashed border-stone-300 px-3 py-2 dark:border-slate-600">
+                          <p className="min-w-0 flex-1 truncate text-sm text-stone-500 line-through dark:text-slate-400">{action.title}</p>
+                          <button type="button" className="btn-ghost size-8 rounded-full px-0" onClick={() => restoreAction(action)} disabled={busyId === action.id} aria-label="恢复行动">
+                            <ArchiveRestore size={14} />
+                          </button>
+                        </div>
+                      ))}
+                    </>
+                  )}
                 </>
               )}
             </div>
@@ -374,6 +444,19 @@ export function SettingsDrawer({ onClose }: { onClose: () => void }) {
           </div>
         </footer>
       </aside>
+      {!data.verifierEnabled && actionModal && (
+        <ActionFormModal action={actionModal.action} onClose={() => setActionModal(null)} />
+      )}
+      {!data.verifierEnabled && confirmArchiveAction && (
+        <ConfirmDialog
+          title="归档这个行动？"
+          message={`「${confirmArchiveAction.title}」将移入归档，可随时恢复。已获得的额度不受影响。`}
+          confirmLabel="归档"
+          busy={busyId === confirmArchiveAction.id}
+          onConfirm={() => void archiveAction(confirmArchiveAction)}
+          onClose={() => setConfirmArchiveAction(null)}
+        />
+      )}
     </div>
   );
 }

@@ -9,6 +9,22 @@ export type WeightVerificationStatus = 'pending' | 'verified' | 'rejected';
 export type RadarCategory = 'urgent' | 'ops' | 'dev' | 'creative' | 'life';
 export type RadarStatus = 'active' | 'waiting' | 'paused' | 'done';
 export type RadarHealth = 'fresh' | 'attention' | 'quiet';
+export type TaskContextTag = 'desk' | 'life' | 'any';
+export type CheckinPolicy = 'instant' | 'note' | 'evidence';
+export type TaskOwnerType = 'human' | 'agent';
+export type TaskReadiness = 'actionable' | 'waiting' | 'needs_clarification';
+
+export interface TaskSpec {
+  instruction?: string;
+  steps?: string[];
+  doneCriteria?: string;
+  estimateMinutes?: number | null;
+  proofHint?: string;
+  contextTag?: TaskContextTag;
+  sourceRef?: string;
+  sourceUrl?: string;
+  blockedReason?: string;
+}
 export type LedgerType =
   | 'checkin'
   | 'checkin_undo'
@@ -51,6 +67,7 @@ export interface Milestone {
   evidenceUrl: string;
   reviewNote: string;
   sortOrder: number;
+  spec: TaskSpec;
 }
 
 export interface WeightStabilizationStatus {
@@ -85,11 +102,14 @@ export interface ActionItem {
   rewardAmount: number;
   bucketId: string;
   maxPerDay: number;
+  checkinPolicy: CheckinPolicy;
+  spec: TaskSpec;
   archived: boolean;
   sortOrder: number;
   createdAt: string;
   todayCount: number;
   todayCheckinIds: string[];
+  completedStepIndexes: number[];
 }
 
 export interface CheckinRecord {
@@ -153,6 +173,12 @@ export interface FocusTask {
   bucketId: string;
   source: string;
   reason: string;
+  ownerType: TaskOwnerType;
+  readiness: TaskReadiness;
+  spec: TaskSpec;
+  completedStepIndexes: number[];
+  snoozedUntil: string | null;
+  snoozeCount: number;
   status: 'active' | 'pending_review' | 'completed' | 'archived';
   submittedAt: string | null;
   submissionNote: string;
@@ -175,6 +201,9 @@ export interface RadarProject {
   summary: string;
   nextAction: string;
   sourceUrl: string;
+  agentTaskCount?: number;
+  humanTaskCount?: number;
+  needsClarificationCount?: number;
   updatedAt: string;
 }
 
@@ -263,6 +292,23 @@ export interface ReflectionSummary {
   pendingReflectionCount: number; // redeemed >= 30 days ago without rating
 }
 
+export interface PendingReviewSummary {
+  total: number;
+  focusTasks: number;
+  milestones: number;
+  weightLogs: number;
+}
+
+export interface WeeklyRecapStats {
+  weekKey: string;
+  verifiedRevenue: number;
+  verifiedDeliveries: number;
+  weightDeltaKg: number | null;
+  resistedAmount: number;
+  resistedCount: number;
+  activeDays: number;
+}
+
 export interface GameStats {
   totalBalance: number;
   escrowBalance: number;
@@ -281,6 +327,8 @@ export interface GameStats {
   recovery: RecoveryStatus;
   syncHealth: SyncHealthStatus;
   reflectionSummary: ReflectionSummary;
+  pendingReviewSummary: PendingReviewSummary;
+  weeklyRecap: WeeklyRecapStats;
   redemptionFreezeUntil: string | null;
   recentActivity: DailyActivityPoint[];
 }

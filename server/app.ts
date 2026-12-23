@@ -57,6 +57,9 @@ import {
   submitFocusTask,
   submitMilestone,
   syncProjects,
+  snoozeFocusTask,
+  setActionStepProgress,
+  setFocusTaskStepProgress,
   transferBucket,
   undoCheckin,
   updateAction,
@@ -64,6 +67,7 @@ import {
   updateGoal,
   updateMilestone,
   updateWish,
+  unsnoozeFocusTask,
 } from './game.js';
 import {
   parseWishLink,
@@ -126,12 +130,28 @@ const transferSchema = z.object({
   amount: z.number().int().positive(),
 });
 
+const checkinPolicySchema = z.enum(['instant', 'note', 'evidence']);
+const taskSpecSchema = z.object({
+  instruction: z.string().trim().max(140).optional(),
+  steps: z.array(z.string().trim().min(1).max(100)).max(5).optional(),
+  doneCriteria: z.string().trim().max(240).optional(),
+  estimateMinutes: z.number().int().min(1).max(480).nullable().optional(),
+  proofHint: z.string().trim().max(200).optional(),
+  contextTag: z.enum(['desk', 'life', 'any']).optional(),
+  sourceRef: z.string().trim().max(200).optional(),
+  sourceUrl: z.string().trim().max(2048).optional(),
+  blockedReason: z.string().trim().max(500).optional(),
+});
+
 const createActionSchema = z.object({
   title: z.string().trim().min(1).max(200),
   rewardAmount: z.number().int().min(0).max(1_000_000),
   bucketId: z.string().min(1),
   goalId: z.string().min(1).nullable().optional(),
   maxPerDay: z.number().int().min(1).max(100).optional(),
+  checkinPolicy: checkinPolicySchema.optional(),
+  spec: taskSpecSchema.optional(),
+  sortOrder: z.number().int().min(0).max(100_000).optional(),
 });
 
 const updateActionSchema = z.object({
@@ -140,6 +160,8 @@ const updateActionSchema = z.object({
   bucketId: z.string().min(1).optional(),
   goalId: z.string().min(1).nullable().optional(),
   maxPerDay: z.number().int().min(1).max(100).optional(),
+  checkinPolicy: checkinPolicySchema.optional(),
+  spec: taskSpecSchema.optional(),
   archived: z.boolean().optional(),
   sortOrder: z.number().int().min(0).max(100_000).optional(),
 });
@@ -147,6 +169,20 @@ const updateActionSchema = z.object({
 const checkinSchema = z.object({
   date: z.string().optional(),
   note: z.string().max(500).optional(),
+  evidenceUrl: z.string().trim().max(2048).optional(),
+});
+
+const actionStepsSchema = z.object({
+  completedStepIndexes: z.array(z.number().int().min(0)),
+});
+
+const focusTaskStepsSchema = z.object({
+  completedStepIndexes: z.array(z.number().int().min(0)),
+});
+
+const focusTaskSnoozeSchema = z.object({
+  hours: z.number().finite().optional(),
+  reason: z.string().max(500).optional(),
 });
 
 const weightLogSchema = z.object({
@@ -163,6 +199,7 @@ const milestoneInputSchema = z.object({
   rewardAmount: z.number().int().min(0).max(1_000_000).optional(),
   rewardBucketId: z.string().min(1).nullable().optional(),
   isMajor: z.boolean().optional(),
+  spec: taskSpecSchema.optional(),
 });
 
 const milestoneUpdateSchema = milestoneInputSchema.partial();
@@ -300,6 +337,9 @@ const syncProjectSchema = z.object({
   summary: z.string().max(2000).optional(),
   nextAction: z.string().max(2000).optional(),
   sourceUrl: z.string().trim().max(2048).optional(),
+  agentTaskCount: z.number().int().min(0).max(100_000).optional(),
+  humanTaskCount: z.number().int().min(0).max(100_000).optional(),
+  needsClarificationCount: z.number().int().min(0).max(100_000).optional(),
 });
 
 const syncFocusTaskSchema = z.object({
@@ -320,6 +360,9 @@ const syncFocusTaskSchema = z.object({
   bucketId: z.string().min(1).nullable().optional(),
   source: z.string().trim().max(100).optional(),
   reason: z.string().max(2000).optional(),
+  ownerType: z.enum(['human', 'agent']).optional(),
+  readiness: z.enum(['actionable', 'waiting', 'needs_clarification']).optional(),
+  spec: taskSpecSchema.optional(),
 });
 
 const syncProjectsSchema = z.object({
@@ -586,8 +629,108 @@ export function createApp(options: CreateAppOptions = {}): Express {
 
   app.use('/api/verifier', requireVerifier);
 
+  const requireSelfServeOrReferee: RequestHandler = (_req, res, next) => {
+    if (verifierEnabled) {
+      res.status(403).json({ error: 'VERIFIER_REQUIRED', message: '独立验证模式下请使用裁判接口执行该修改' });
+      return;
+    }
+    next();
+  };
+
+  const requireSelfServeWishGuard: RequestHandler = (req, res, next) => {
+    if (!verifierEnabled) {
+      next();
+      return;
+    }
+    const wishId = String(req.params.id ?? '');
+    const wish = db
+      .prepare('SELECT status, price, shards_required, cooling_hours, cooling_until FROM wishes WHERE id = ?')
+      .get(wishId) as
+      | { status: string; price: number; shards_required: number; cooling_hours: number; cooling_until: string }
+      | undefined;
+    if (!wish) {
+      next();
+      return;
+    }
+    if (req.method === 'DELETE' && wish.status === 'pending') {
+      res.status(403).json({
+        error: 'VERIFIER_REQUIRED',
+        message: '冷静期内的心愿请点「忍住了，不买了」；如确需删除请联系裁判',
+      });
+      return;
+    }
+    if (req.method === 'PATCH' && wish.status === 'pending') {
+      const body = req.body as
+        | { price?: number; shardsRequired?: number; coolingHours?: number; coolingUntil?: string }
+        | undefined;
+      const coolingUntilMs = Date.parse(wish.cooling_until);
+      const inputCoolingUntilMs = body?.coolingUntil === undefined ? undefined : Date.parse(body.coolingUntil);
+      if (
+        (body?.price !== undefined && body.price < wish.price) ||
+        (body?.shardsRequired !== undefined && body.shardsRequired < wish.shards_required) ||
+        (body?.coolingHours !== undefined && body.coolingHours < wish.cooling_hours) ||
+        (inputCoolingUntilMs !== undefined && inputCoolingUntilMs < coolingUntilMs)
+      ) {
+        res.status(403).json({ error: 'VERIFIER_REQUIRED', message: '独立验证模式下玩家不能降低心愿约束' });
+        return;
+      }
+    }
+    next();
+  };
+
   app.get('/api/verifier/pending', (_req, res) => {
     res.json(getVerifierPending(db));
+  });
+
+  app.post('/api/verifier/actions', (req, res) => {
+    const body = createActionSchema.parse(req.body ?? {});
+    res.json(createAction(db, body, now(), authRequired, verifierEnabled, 'referee'));
+  });
+
+  app.patch('/api/verifier/actions/:id', (req, res) => {
+    const body = updateActionSchema.parse(req.body ?? {});
+    res.json(updateAction(db, String(req.params.id), body, now(), authRequired, verifierEnabled, 'referee'));
+  });
+
+  app.delete('/api/verifier/actions/:id', (req, res) => {
+    res.json(archiveAction(db, String(req.params.id), now(), authRequired, verifierEnabled, 'referee'));
+  });
+
+  app.post('/api/verifier/goals', (req, res) => {
+    const body = createGoalSchema.parse(req.body ?? {});
+    res.json(createGoal(db, body, now(), authRequired, verifierEnabled, 'referee'));
+  });
+
+  app.patch('/api/verifier/goals/:id', (req, res) => {
+    const body = updateGoalSchema.parse(req.body ?? {});
+    res.json(updateGoal(db, String(req.params.id), body, now(), authRequired, verifierEnabled, 'referee'));
+  });
+
+  app.delete('/api/verifier/goals/:id', (req, res) => {
+    res.json(archiveGoal(db, String(req.params.id), now(), authRequired, verifierEnabled, 'referee'));
+  });
+
+  app.post('/api/verifier/goals/:id/milestones', (req, res) => {
+    const body = milestoneInputSchema.parse(req.body ?? {});
+    res.json(createMilestone(db, String(req.params.id), body, now(), authRequired, verifierEnabled, 'referee'));
+  });
+
+  app.patch('/api/verifier/milestones/:id', (req, res) => {
+    const body = milestoneUpdateSchema.parse(req.body ?? {});
+    res.json(updateMilestone(db, String(req.params.id), body, now(), authRequired, verifierEnabled, 'referee'));
+  });
+
+  app.delete('/api/verifier/milestones/:id', (req, res) => {
+    res.json(deleteMilestone(db, String(req.params.id), now(), authRequired, verifierEnabled, 'referee'));
+  });
+
+  app.patch('/api/verifier/wishes/:id', (req, res) => {
+    const body = updateWishSchema.parse(req.body ?? {});
+    res.json(updateWish(db, String(req.params.id), body, now(), authRequired, verifierEnabled, 'referee'));
+  });
+
+  app.delete('/api/verifier/wishes/:id', (req, res) => {
+    res.json(deleteWish(db, String(req.params.id), now(), authRequired, verifierEnabled, 'referee'));
   });
 
   app.get('/api/verifier/weight-logs/:id/photo', (req, res) => {
@@ -692,24 +835,47 @@ export function createApp(options: CreateAppOptions = {}): Express {
     sendWeightPhoto(res, String(req.params.id));
   });
 
-  app.post('/api/actions', (req, res) => {
+  app.post('/api/actions', requireSelfServeOrReferee, (req, res) => {
     const body = createActionSchema.parse(req.body ?? {});
-    res.json(createAction(db, body, now(), authRequired, verifierEnabled));
+    res.json(createAction(db, body, now(), authRequired, verifierEnabled, 'player'));
   });
 
-  app.patch('/api/actions/:id', (req, res) => {
+  app.patch('/api/actions/:id', requireSelfServeOrReferee, (req, res) => {
     const body = updateActionSchema.parse(req.body ?? {});
-    res.json(updateAction(db, String(req.params.id), body, now(), authRequired, verifierEnabled));
+    res.json(updateAction(db, String(req.params.id), body, now(), authRequired, verifierEnabled, 'player'));
   });
 
-  app.delete('/api/actions/:id', (req, res) => {
-    res.json(archiveAction(db, String(req.params.id), now(), authRequired, verifierEnabled));
+  app.delete('/api/actions/:id', requireSelfServeOrReferee, (req, res) => {
+    res.json(archiveAction(db, String(req.params.id), now(), authRequired, verifierEnabled, 'player'));
   });
 
   app.post('/api/actions/:id/checkin', (req, res) => {
     const body = checkinSchema.parse(req.body ?? {});
     res.json(
-      recordCheckin(db, String(req.params.id), body.date, body.note, now(), authRequired, verifierEnabled),
+      recordCheckin(
+        db,
+        String(req.params.id),
+        body.date,
+        body.note,
+        now(),
+        authRequired,
+        verifierEnabled,
+        body.evidenceUrl,
+      ),
+    );
+  });
+
+  app.post('/api/actions/:id/steps', (req, res) => {
+    const body = actionStepsSchema.parse(req.body ?? {});
+    res.json(
+      setActionStepProgress(
+        db,
+        String(req.params.id),
+        body.completedStepIndexes,
+        now(),
+        authRequired,
+        verifierEnabled,
+      ),
     );
   });
 
@@ -734,36 +900,36 @@ export function createApp(options: CreateAppOptions = {}): Express {
     );
   });
 
-  app.post('/api/goals', (req, res) => {
+  app.post('/api/goals', requireSelfServeOrReferee, (req, res) => {
     const body = createGoalSchema.parse(req.body ?? {});
-    res.json(createGoal(db, body, now(), authRequired, verifierEnabled));
+    res.json(createGoal(db, body, now(), authRequired, verifierEnabled, 'player'));
   });
 
-  app.patch('/api/goals/:id', (req, res) => {
+  app.patch('/api/goals/:id', requireSelfServeOrReferee, (req, res) => {
     const body = updateGoalSchema.parse(req.body ?? {});
-    res.json(updateGoal(db, String(req.params.id), body, now(), authRequired, verifierEnabled));
+    res.json(updateGoal(db, String(req.params.id), body, now(), authRequired, verifierEnabled, 'player'));
   });
 
-  app.delete('/api/goals/:id', (req, res) => {
-    res.json(archiveGoal(db, String(req.params.id), now(), authRequired, verifierEnabled));
+  app.delete('/api/goals/:id', requireSelfServeOrReferee, (req, res) => {
+    res.json(archiveGoal(db, String(req.params.id), now(), authRequired, verifierEnabled, 'player'));
   });
 
-  app.post('/api/goals/:id/milestones', (req, res) => {
+  app.post('/api/goals/:id/milestones', requireSelfServeOrReferee, (req, res) => {
     const body = milestoneInputSchema.parse(req.body ?? {});
-    res.json(createMilestone(db, String(req.params.id), body, now(), authRequired, verifierEnabled));
+    res.json(createMilestone(db, String(req.params.id), body, now(), authRequired, verifierEnabled, 'player'));
   });
 
-  app.patch('/api/milestones/:id', (req, res) => {
+  app.patch('/api/milestones/:id', requireSelfServeOrReferee, (req, res) => {
     const body = milestoneUpdateSchema.parse(req.body ?? {});
-    res.json(updateMilestone(db, String(req.params.id), body, now(), authRequired, verifierEnabled));
+    res.json(updateMilestone(db, String(req.params.id), body, now(), authRequired, verifierEnabled, 'player'));
   });
 
-  app.delete('/api/milestones/:id', (req, res) => {
-    res.json(deleteMilestone(db, String(req.params.id), now(), authRequired, verifierEnabled));
+  app.delete('/api/milestones/:id', requireSelfServeOrReferee, (req, res) => {
+    res.json(deleteMilestone(db, String(req.params.id), now(), authRequired, verifierEnabled, 'player'));
   });
 
-  app.post('/api/milestones/:id/complete', (req, res) => {
-    res.json(completeMilestone(db, String(req.params.id), now(), authRequired, verifierEnabled));
+  app.post('/api/milestones/:id/complete', requireSelfServeOrReferee, (req, res) => {
+    res.json(completeMilestone(db, String(req.params.id), now(), authRequired, verifierEnabled, 'player'));
   });
 
   app.post('/api/milestones/:id/submit', (req, res) => {
@@ -774,6 +940,31 @@ export function createApp(options: CreateAppOptions = {}): Express {
   app.post('/api/focus-tasks/:id/submit', (req, res) => {
     const body = submitSchema.parse(req.body ?? {});
     res.json(submitFocusTask(db, String(req.params.id), body, now(), authRequired, verifierEnabled));
+  });
+
+  app.post('/api/focus-tasks/:id/steps', (req, res) => {
+    const body = focusTaskStepsSchema.parse(req.body ?? {});
+    res.json(
+      setFocusTaskStepProgress(
+        db,
+        String(req.params.id),
+        body.completedStepIndexes,
+        now(),
+        authRequired,
+        verifierEnabled,
+      ),
+    );
+  });
+
+  app.post('/api/focus-tasks/:id/snooze', (req, res) => {
+    const body = focusTaskSnoozeSchema.parse(req.body ?? {});
+    res.json(
+      snoozeFocusTask(db, String(req.params.id), body, now(), authRequired, verifierEnabled),
+    );
+  });
+
+  app.post('/api/focus-tasks/:id/unsnooze', (req, res) => {
+    res.json(unsnoozeFocusTask(db, String(req.params.id), now(), authRequired, verifierEnabled));
   });
 
   app.post('/api/buckets/transfer', (req, res) => {
@@ -815,9 +1006,9 @@ export function createApp(options: CreateAppOptions = {}): Express {
     }
   });
 
-  app.patch('/api/wishes/:id', (req, res) => {
+  app.patch('/api/wishes/:id', requireSelfServeWishGuard, (req, res) => {
     const body = updateWishSchema.parse(req.body ?? {});
-    res.json(updateWish(db, String(req.params.id), body, now(), authRequired, verifierEnabled));
+    res.json(updateWish(db, String(req.params.id), body, now(), authRequired, verifierEnabled, 'player'));
   });
 
   app.post('/api/wishes/:id/reflect', (req, res) => {
@@ -833,8 +1024,8 @@ export function createApp(options: CreateAppOptions = {}): Express {
     res.json(resistWish(db, String(req.params.id), now(), authRequired, verifierEnabled));
   });
 
-  app.delete('/api/wishes/:id', (req, res) => {
-    res.json(deleteWish(db, String(req.params.id), now(), authRequired, verifierEnabled));
+  app.delete('/api/wishes/:id', requireSelfServeWishGuard, (req, res) => {
+    res.json(deleteWish(db, String(req.params.id), now(), authRequired, verifierEnabled, 'player'));
   });
 
   app.use('/api', (_req, res) => {

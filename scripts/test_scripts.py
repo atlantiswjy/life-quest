@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline unit tests for the Life Quest v3 automation scripts."""
+"""Offline unit tests for the Life Quest v4 automation scripts."""
 
 from __future__ import annotations
 
@@ -52,14 +52,42 @@ class SilentSyncTests(unittest.TestCase):
             ]
         }
         threads = [{"title": "Client Portal urgent follow-up", "status": "active", "urgent": True}]
-        payload = silent_sync.build_payload(board, list_response, threads)
+        issues = [
+            {
+                "id": "issue-client-1",
+                "identifier": "GERE-44",
+                "project_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0",
+                "project_title": "Client Portal",
+                "title": "Follow up with client",
+                "description": (
+                    "## 下一步\n"
+                    "1. Review the client reply\n"
+                    "2. Send the confirmation\n\n"
+                    "## 验收标准\n"
+                    "- Client confirms the next step"
+                ),
+                "status": "blocked",
+                "priority": "urgent",
+                "assignee_type": "member",
+                "updated_at": iso_days_ago(2),
+                "url": "",
+            }
+        ]
+        payload = silent_sync.build_payload(board, list_response, threads, issues)
 
         self.assertEqual(payload["replaceFocusTasks"], True)
-        self.assertEqual(payload["syncSource"], "silent-sync-v3")
+        self.assertEqual(payload["syncSource"], "silent-sync-v4")
         project = payload["projects"][0]
         self.assertEqual(project["externalId"], "multica:0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0")
+        self.assertEqual(project["agentTaskCount"], 0)
+        self.assertEqual(project["humanTaskCount"], 1)
+        self.assertEqual(project["needsClarificationCount"], 0)
+        self.assertEqual(project["nextAction"], "Follow up with client")
         focus = payload["focusTasks"][0]
-        self.assertEqual(focus["externalId"], "focus:multica:0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0")
+        self.assertEqual(focus["externalId"], "focus:issue:issue-client-1")
+        self.assertEqual(focus["ownerType"], "human")
+        self.assertEqual(focus["readiness"], "actionable")
+        self.assertEqual(focus["spec"]["sourceRef"], "GERE-44")
         self.assertGreaterEqual(focus["priorityScore"], 95)
         self.assertTrue(focus["isUrgent"])
 
@@ -74,11 +102,14 @@ class SilentSyncTests(unittest.TestCase):
                 }
             ]
         }
-        payload = silent_sync.build_payload(board, {"projects": []}, [])
+        payload = silent_sync.build_payload(board, {"projects": []}, [], [])
         last_activity = datetime.fromisoformat(payload["projects"][0]["lastActivityAt"])
         age_days = (datetime.now(timezone.utc) - last_activity).total_seconds() / 86400
         self.assertGreaterEqual(age_days, 29)
         self.assertLess(age_days, 31)
+        self.assertEqual(payload["focusTasks"], [])
+        self.assertEqual(payload["projects"][0]["nextAction"], "")
+        self.assertNotIn("15 分钟最小一步", payload["projects"][0]["nextAction"])
 
     def test_list_projects_top_level_array_and_local_repo_activity(self) -> None:
         list_response = [
@@ -106,6 +137,249 @@ class SilentSyncTests(unittest.TestCase):
         project = payload["projects"][0]
         self.assertEqual(project["externalId"], "multica:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
         self.assertEqual(project["lastActivityAt"], recent_iso)
+        self.assertEqual(project["agentTaskCount"], 0)
+        self.assertEqual(project["humanTaskCount"], 0)
+        self.assertEqual(project["needsClarificationCount"], 0)
+
+    def test_member_issue_builds_concrete_v4_focus_task(self) -> None:
+        list_response = {
+            "projects": [
+                {
+                    "id": "proj-member",
+                    "title": "Account Recovery",
+                    "local_paths": [],
+                }
+            ]
+        }
+        board = {
+            "projects": [
+                {
+                    "title": "Account Recovery",
+                    "status": "active",
+                    "local_paths": [],
+                }
+            ]
+        }
+        issues = [
+            {
+                "id": "issue-member-1",
+                "identifier": "GERE-44",
+                "project_id": "proj-member",
+                "project_title": "Account Recovery",
+                "title": "恢复账户访问",
+                "description": (
+                    "## 背景\n"
+                    "账户被锁定。\n\n"
+                    "## 下一步\n"
+                    "1. 填入手机验证码\n"
+                    "2. 核对账户余额\n"
+                    "3. 重启客户端\n\n"
+                    "## 验收标准\n"
+                    "- 能正常登录\n"
+                    "- 余额显示一致"
+                ),
+                "status": "blocked",
+                "priority": "high",
+                "assignee_type": "member",
+                "updated_at": iso_days_ago(0),
+                "url": "",
+            }
+        ]
+
+        payload = silent_sync.build_payload(board, list_response, [], issues)
+
+        self.assertEqual(len(payload["focusTasks"]), 1)
+        focus = payload["focusTasks"][0]
+        self.assertEqual(focus["externalId"], "focus:issue:issue-member-1")
+        self.assertEqual(focus["ownerType"], "human")
+        self.assertEqual(focus["readiness"], "actionable")
+        self.assertEqual(focus["title"], "恢复账户访问")
+        self.assertEqual(focus["spec"]["sourceRef"], "GERE-44")
+        self.assertEqual(focus["spec"]["steps"], ["填入手机验证码", "核对账户余额", "重启客户端"])
+        self.assertEqual(focus["spec"]["doneCriteria"], "能正常登录；余额显示一致")
+        self.assertEqual(focus["spec"]["instruction"], "填入手机验证码")
+        self.assertIsInstance(focus["spec"]["estimateMinutes"], int)
+        self.assertIn(focus["spec"]["contextTag"], ("desk", "life", "any"))
+        self.assertNotIn("sourceUrl", focus["spec"])
+        project = payload["projects"][0]
+        self.assertEqual(project["humanTaskCount"], 1)
+        self.assertEqual(project["agentTaskCount"], 0)
+        self.assertEqual(project["needsClarificationCount"], 0)
+        self.assertEqual(project["nextAction"], "恢复账户访问")
+
+    def test_agent_issue_never_becomes_focus_task(self) -> None:
+        list_response = {
+            "projects": [
+                {
+                    "id": "proj-agent",
+                    "title": "Agent Pipeline",
+                    "local_paths": [],
+                }
+            ]
+        }
+        board = {
+            "projects": [
+                {
+                    "title": "Agent Pipeline",
+                    "status": "active",
+                    "local_paths": [],
+                }
+            ]
+        }
+        issues = [
+            {
+                "id": "issue-agent-1",
+                "identifier": "GERE-50",
+                "project_id": "proj-agent",
+                "project_title": "Agent Pipeline",
+                "title": "生成周报草稿",
+                "description": "## 下一步\n- 汇总本周数据\n\n## 验收标准\n- 草稿已生成",
+                "status": "in_progress",
+                "priority": "high",
+                "assignee_type": "agent",
+                "updated_at": iso_days_ago(0),
+                "url": "",
+            }
+        ]
+
+        payload = silent_sync.build_payload(board, list_response, [], issues)
+
+        self.assertEqual(payload["focusTasks"], [])
+        project = payload["projects"][0]
+        self.assertEqual(project["agentTaskCount"], 1)
+        self.assertEqual(project["humanTaskCount"], 0)
+        self.assertEqual(project["needsClarificationCount"], 0)
+        self.assertEqual(project["nextAction"], "生成周报草稿")
+        self.assertIn("Agent", project["summary"])
+
+    def test_waiting_human_issue_sorts_after_actionable(self) -> None:
+        list_response = {
+            "projects": [
+                {
+                    "id": "proj-sort",
+                    "title": "Launch Ops",
+                    "local_paths": [],
+                }
+            ]
+        }
+        board = {
+            "projects": [
+                {
+                    "title": "Launch Ops",
+                    "status": "active",
+                    "local_paths": [],
+                }
+            ]
+        }
+        issues = [
+            {
+                "id": "issue-wait-1",
+                "identifier": "GERE-60",
+                "project_id": "proj-sort",
+                "project_title": "Launch Ops",
+                "title": "取得银行授权",
+                "description": "需要先取得银行授权，等待对方提供材料后再继续接入。",
+                "status": "blocked",
+                "priority": "urgent",
+                "assignee_type": "member",
+                "updated_at": iso_days_ago(0),
+                "url": "",
+            },
+            {
+                "id": "issue-action-1",
+                "identifier": "GERE-61",
+                "project_id": "proj-sort",
+                "project_title": "Launch Ops",
+                "title": "核对余额",
+                "description": "## 下一步\n- 填入账户余额并核对账单\n\n## 验收标准\n- 余额与账单一致",
+                "status": "blocked",
+                "priority": "medium",
+                "assignee_type": "member",
+                "updated_at": iso_days_ago(2),
+                "url": "",
+            },
+        ]
+
+        payload = silent_sync.build_payload(board, list_response, [], issues)
+
+        self.assertEqual(len(payload["focusTasks"]), 2)
+        first, second = payload["focusTasks"]
+        self.assertEqual(first["externalId"], "focus:issue:issue-action-1")
+        self.assertEqual(first["readiness"], "actionable")
+        self.assertEqual(second["externalId"], "focus:issue:issue-wait-1")
+        self.assertEqual(second["readiness"], "waiting")
+        self.assertTrue(second["spec"]["blockedReason"])
+        self.assertIn("授权", second["spec"]["blockedReason"])
+        self.assertGreater(first["priorityScore"], second["priorityScore"])
+
+    def test_no_concrete_human_issues_produce_no_filler(self) -> None:
+        list_response = {
+            "projects": [
+                {
+                    "id": "proj-empty",
+                    "title": "Quiet Project",
+                    "local_paths": [],
+                }
+            ]
+        }
+        board = {
+            "projects": [
+                {
+                    "title": "Quiet Project",
+                    "status": "active",
+                    "local_paths": [],
+                    "by_status": {"backlog": 2},
+                }
+            ]
+        }
+        issues = [
+            {
+                "id": "issue-vague-1",
+                "identifier": "GERE-70",
+                "project_id": "proj-empty",
+                "project_title": "Quiet Project",
+                "title": "待定",
+                "description": "",
+                "status": "backlog",
+                "priority": "medium",
+                "assignee_type": "member",
+                "updated_at": iso_days_ago(0),
+                "url": "",
+            }
+        ]
+
+        payload = silent_sync.build_payload(board, list_response, [], issues)
+
+        self.assertEqual(payload["focusTasks"], [])
+        project = payload["projects"][0]
+        self.assertEqual(project["humanTaskCount"], 1)
+        self.assertEqual(project["agentTaskCount"], 0)
+        self.assertEqual(project["needsClarificationCount"], 1)
+        self.assertEqual(project["nextAction"], "待定")
+        self.assertNotIn("15 分钟最小一步", project["nextAction"])
+
+    def test_list_issues_uses_open_only(self) -> None:
+        with patch("silent_sync.run_sync_command", return_value=[]) as run_command:
+            issues = silent_sync.load_open_issues("sync_board.py")
+
+        self.assertEqual(issues, [])
+        run_command.assert_called_once_with("sync_board.py", "list-issues", "--open-only")
+
+    def test_list_issues_falls_back_when_command_is_unsupported(self) -> None:
+        with patch("silent_sync.run_sync_command", side_effect=RuntimeError("unsupported")):
+            issues, available = silent_sync.load_open_issues_status("sync_board.py")
+
+        self.assertEqual(issues, [])
+        self.assertFalse(available)
+        payload = silent_sync.build_payload({"projects": []}, [], [], issues, issues_available=available)
+        self.assertFalse(payload["replaceFocusTasks"])
+
+    def test_private_and_credential_urls_are_stripped(self) -> None:
+        self.assertEqual(silent_sync._http_url("http://localhost:3999/issues/1"), "")
+        self.assertEqual(silent_sync._http_url("http://127.0.0.1:8080/a"), "")
+        self.assertEqual(silent_sync._http_url("http://192.168.1.2/admin"), "")
+        self.assertEqual(silent_sync._http_url("https://user:pass@example.com/a"), "")
+        self.assertEqual(silent_sync._http_url("https://example.com/ok"), "https://example.com/ok")
 
 
 class OutboxTests(unittest.TestCase):
@@ -122,7 +396,7 @@ class OutboxTests(unittest.TestCase):
                 "endpoint": "/api/verifier/revenue",
                 "payload": {"externalId": "opp:1", "source": "opportunity-radar", "netRevenue": 12},
             }
-            common.save_outbox({"syncSource": "silent-sync-v3"}, [event], outbox_path)
+            common.save_outbox({"syncSource": "silent-sync-v4"}, [event], outbox_path)
             with patch("common.request_json", side_effect=fake_request_json):
                 result = common.flush_outbox("", "", outbox_path)
 
