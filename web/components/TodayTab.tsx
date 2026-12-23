@@ -125,35 +125,10 @@ export function TodayTab() {
   };
 
 
-  const weekDays = useMemo(() => {
-    const todayDate = parseDateKey(data.today || toDateKey(new Date(now)));
-    const weekday = (todayDate.getDay() + 6) % 7;
-    return Array.from({ length: 7 }, (_, index) => {
-      const date = new Date(todayDate);
-      date.setDate(todayDate.getDate() - weekday + index);
-      const key = toDateKey(date);
-      const point = stats.recentActivity.find((item) => item.date === key);
-      return { key, label: ["一", "二", "三", "四", "五", "六", "日"][index], active: Boolean(point && point.checkinCount > 0), isFuture: key > (data.today || toDateKey(new Date(now))) };
-    });
-  }, [data.today, now, stats.recentActivity]);
-
-  const stripDays = useMemo(() => {
-    const todayKey = data.today || toDateKey(new Date(now));
-    const todayDate = parseDateKey(todayKey);
-    return Array.from({ length: 14 }, (_, index) => {
-      const date = new Date(todayDate);
-      date.setDate(todayDate.getDate() - 13 + index);
-      const key = toDateKey(date);
-      const point = stats.recentActivity.find((item) => item.date === key);
-      return { key, count: point?.checkinCount ?? 0, earned: point?.earnedAmount ?? 0, isToday: key === todayKey };
-    });
-  }, [data.today, now, stats.recentActivity]);
-
-  const maxStrip = Math.max(1, ...stripDays.map((day) => day.count));
-
-
   return (
-    <div className="space-y-4">
+    <div className="space-y-4 lg:space-y-6">
+      <div className="lg:grid lg:grid-cols-12 lg:items-start lg:gap-5">
+      <div className="space-y-4 lg:col-span-7 lg:space-y-0 xl:col-span-8">
       <section className="relative overflow-hidden rounded-[28px] bg-gradient-to-br from-amber-400 via-amber-500 to-orange-500 p-5 text-white shadow-[0_18px_40px_-18px_rgb(245_158_11/0.9)]">
         <div className="pointer-events-none absolute -right-10 -top-10 size-40 rounded-full bg-white/15 blur-2xl" />
         <div className="pointer-events-none absolute -bottom-14 -left-6 size-44 rounded-full bg-orange-300/30 blur-2xl" />
@@ -203,9 +178,9 @@ export function TodayTab() {
               )}
             </div>
           )}
-          <div className="-mx-1 mt-4 flex gap-2 overflow-x-auto px-1 pb-1 no-scrollbar">
+          <div className="-mx-1 mt-4 flex gap-2 overflow-x-auto px-1 pb-1 no-scrollbar sm:mx-0 sm:grid sm:grid-cols-2 sm:gap-2.5 sm:overflow-visible sm:px-0 sm:pb-0 xl:grid-cols-4">
             {activeBuckets.map((bucket) => (
-              <div key={bucket.id} className="flex min-w-[150px] shrink-0 items-center justify-between gap-2 rounded-2xl bg-white/95 px-3 py-2.5 text-stone-900 shadow-sm dark:bg-slate-900/80 dark:text-white">
+              <div key={bucket.id} className="flex min-w-[150px] shrink-0 items-center justify-between gap-2 rounded-2xl bg-white/95 px-3 py-2.5 text-stone-900 shadow-sm sm:min-w-0 dark:bg-slate-900/80 dark:text-white">
                 <div className="min-w-0">
                   <p className="truncate text-xs font-medium text-stone-500 dark:text-slate-400">{bucket.name}</p>
                   <p className="tnum text-sm font-bold">{yuan(bucket.balance)}</p>
@@ -226,8 +201,22 @@ export function TodayTab() {
         </div>
       </section>
 
-      <RealOutcomesStrip />
+      <div className="lg:hidden">
+        <RealOutcomesStrip />
+        <div className="mt-4">
+          <WeeklyRhythmCard />
+        </div>
+      </div>
+      </div>
 
+      <div className="hidden lg:col-span-5 lg:flex lg:flex-col lg:gap-4 xl:col-span-4">
+        <RealOutcomesStrip />
+        <WeeklyRhythmCard />
+      </div>
+      </div>
+
+      <div className="lg:grid lg:grid-cols-12 lg:items-start lg:gap-6">
+      <div className="space-y-4 lg:col-span-7 lg:space-y-5 xl:col-span-8">
       {stats.recovery?.needsRecovery && <RecoveryCard />}
 
       {freezeActive && stats.redemptionFreezeUntil && (
@@ -240,7 +229,9 @@ export function TodayTab() {
       {focusTasks.length > 0 && <FocusTaskList tasks={focusTasks} />}
 
       {weightGoal && (
-        <WeightQuickLog goal={weightGoal} />
+        <div className="lg:hidden">
+          <WeightQuickLog goal={weightGoal} />
+        </div>
       )}
 
       <section className="space-y-3">
@@ -263,6 +254,7 @@ export function TodayTab() {
                 {group.goal.title}
               </p>
             )}
+            <div className="space-y-2 md:grid md:grid-cols-2 md:gap-3 md:space-y-0">
             {group.items.map((action) => {
               const bucket = bucketById(buckets, action.bucketId);
               const done = action.todayCount;
@@ -315,10 +307,61 @@ export function TodayTab() {
                 </div>
               );
             })}
+            </div>
           </div>
         ))}
       </section>
+      </div>
 
+      <div className="space-y-4 lg:col-span-5 lg:space-y-5 lg:sticky lg:top-6 xl:col-span-4">
+      {weightGoal && (
+        <div className="hidden lg:block">
+          <WeightQuickLog goal={weightGoal} />
+        </div>
+      )}
+
+      <ProjectRadar projects={data.radarProjects} syncStale={Boolean(stats.syncHealth?.stale)} />
+      </div>
+      </div>
+
+      {actionModal && <ActionFormModal action={actionModal.action} onClose={() => setActionModal(null)} />}
+    </div>
+  );
+}
+
+function WeeklyRhythmCard() {
+  const { data } = useApp();
+  const now = useNow(60000);
+  const { stats } = data;
+  const { weeklyBonus } = stats;
+
+  const weekDays = useMemo(() => {
+    const todayDate = parseDateKey(data.today || toDateKey(new Date(now)));
+    const weekday = (todayDate.getDay() + 6) % 7;
+    return Array.from({ length: 7 }, (_, index) => {
+      const date = new Date(todayDate);
+      date.setDate(todayDate.getDate() - weekday + index);
+      const key = toDateKey(date);
+      const point = stats.recentActivity.find((item) => item.date === key);
+      return { key, label: ["一", "二", "三", "四", "五", "六", "日"][index], active: Boolean(point && point.checkinCount > 0), isFuture: key > (data.today || toDateKey(new Date(now))) };
+    });
+  }, [data.today, now, stats.recentActivity]);
+
+  const stripDays = useMemo(() => {
+    const todayKey = data.today || toDateKey(new Date(now));
+    const todayDate = parseDateKey(todayKey);
+    return Array.from({ length: 14 }, (_, index) => {
+      const date = new Date(todayDate);
+      date.setDate(todayDate.getDate() - 13 + index);
+      const key = toDateKey(date);
+      const point = stats.recentActivity.find((item) => item.date === key);
+      return { key, count: point?.checkinCount ?? 0, earned: point?.earnedAmount ?? 0, isToday: key === todayKey };
+    });
+  }, [data.today, now, stats.recentActivity]);
+
+  const maxStrip = Math.max(1, ...stripDays.map((day) => day.count));
+
+  return (
       <section className="card px-4 py-4">
         <div className="flex items-center justify-between">
           <div>
@@ -377,11 +420,6 @@ export function TodayTab() {
           </div>
         </div>
       </section>
-
-      <ProjectRadar projects={data.radarProjects} syncStale={Boolean(stats.syncHealth?.stale)} />
-
-      {actionModal && <ActionFormModal action={actionModal.action} onClose={() => setActionModal(null)} />}
-    </div>
   );
 }
 
@@ -557,19 +595,37 @@ function RecoveryCard() {
   );
 }
 
+type RadarFilter = "all" | RadarHealth;
+
 function ProjectRadar({ projects, syncStale }: { projects: RadarProject[]; syncStale: boolean }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(
+    () => typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(min-width: 1024px)").matches,
+  );
+  const [filter, setFilter] = useState<RadarFilter>("all");
   if (projects.length === 0) return null;
   const quietCount = projects.filter((project) => project.health === "quiet").length;
+  const counts: Record<RadarFilter, number> = {
+    all: projects.length,
+    attention: projects.filter((project) => project.health === "attention").length,
+    fresh: projects.filter((project) => project.health === "fresh").length,
+    quiet: quietCount,
+  };
+  const filterOptions: Array<{ id: RadarFilter; label: string }> = [
+    { id: "all", label: "全部" },
+    { id: "attention", label: "待关注" },
+    { id: "fresh", label: "活跃" },
+    { id: "quiet", label: "静默" },
+  ];
+  const visibleGroups = RADAR_GROUPS.filter((group) => filter === "all" || group.health === filter);
   return (
-    <section className="pt-1">
+    <section className="card px-4 py-3">
       <button
         type="button"
         onClick={() => setOpen((current) => !current)}
         aria-expanded={open}
-        className="flex w-full items-center justify-between rounded-2xl px-4 py-3 text-sm font-semibold text-stone-500 dark:text-slate-400"
+        className="flex w-full items-center justify-between rounded-2xl py-1 text-sm font-semibold text-stone-500 dark:text-slate-400"
       >
-        <span className="flex items-center gap-2">
+        <span className="flex min-w-0 flex-wrap items-center gap-2">
           <Radar size={16} aria-hidden />
           项目雷达 · 共 {projects.length} 个项目（{quietCount} 个近期静默）
           {syncStale && (
@@ -582,30 +638,52 @@ function ProjectRadar({ projects, syncStale }: { projects: RadarProject[]; syncS
         {open ? <ChevronUp size={16} aria-hidden /> : <ChevronDown size={16} aria-hidden />}
       </button>
       {open && (
-        <div className="mt-1 space-y-3">
-          {RADAR_GROUPS.map((group) => {
-            const items = projects.filter((project) => project.health === group.health);
-            if (items.length === 0) return null;
-            return (
-              <div key={group.health} className="card px-4 py-3">
-                <p className="flex items-center gap-2 text-xs font-bold text-stone-500 dark:text-slate-400">
-                  <span className={`size-2 rounded-full ${group.dot}`} />
-                  {group.label} · {items.length}
-                </p>
-                <ul className="mt-2 space-y-2">
-                  {items.map((project) => (
-                    <li key={project.id} className="border-t border-stone-100 pt-2 first:border-t-0 first:pt-0 dark:border-slate-700/60">
-                      <p className="truncate text-sm font-semibold">{project.title}</p>
-                      <p className="tnum mt-0.5 text-xs text-stone-400 dark:text-slate-500">
-                        {project.daysSinceActivity} 天未动
-                        {project.nextAction ? ` · 下一步：${project.nextAction}` : ""}
-                      </p>
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            );
-          })}
+        <div className="mt-3">
+          <div className="flex flex-wrap gap-1.5">
+            {filterOptions.map((option) => (
+              <button
+                key={option.id}
+                type="button"
+                onClick={() => setFilter(option.id)}
+                className={cn(
+                  "press tnum rounded-full px-2.5 py-1 text-xs font-semibold transition-colors",
+                  filter === option.id
+                    ? "bg-stone-900 text-white dark:bg-white dark:text-slate-900"
+                    : "bg-stone-100 text-stone-500 hover:bg-stone-200 dark:bg-slate-700/70 dark:text-slate-300 dark:hover:bg-slate-700",
+                )}
+              >
+                {option.label} {counts[option.id]}
+              </button>
+            ))}
+          </div>
+          <div className="desktop-scroll mt-3 space-y-3 lg:max-h-[460px] lg:overflow-y-auto lg:pr-1">
+            {visibleGroups.map((group) => {
+              const items = projects.filter((project) => project.health === group.health);
+              if (items.length === 0) return null;
+              return (
+                <div key={group.health}>
+                  <p className="flex items-center gap-2 px-1 text-xs font-bold text-stone-500 dark:text-slate-400">
+                    <span className={`size-2 rounded-full ${group.dot}`} />
+                    {group.label} · {items.length}
+                  </p>
+                  <ul className="mt-1.5 space-y-1">
+                    {items.map((project) => (
+                      <li
+                        key={project.id}
+                        className="rounded-2xl bg-stone-100/70 px-3 py-2 dark:bg-slate-800/60"
+                      >
+                        <p className="truncate text-sm font-semibold">{project.title}</p>
+                        <p className="tnum mt-0.5 text-xs text-stone-400 dark:text-slate-500">
+                          {project.daysSinceActivity} 天未动
+                          {project.nextAction ? ` · 下一步：${project.nextAction}` : ""}
+                        </p>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              );
+            })}
+          </div>
         </div>
       )}
     </section>
@@ -618,7 +696,9 @@ function WeightQuickLog({ goal }: { goal: Goal }) {
   const [busy, setBusy] = useState(false);
   const [photo, setPhoto] = useState<string | null>(null);
   const [photoBusy, setPhotoBusy] = useState(false);
+  const [dragging, setDragging] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
+  const photoRequestRef = useRef(0);
   const verifierEnabled = data.verifierEnabled;
   const stabilization = goal.stabilization;
   const remaining = stabilization ? Math.max(0, stabilization.requiredDays - stabilization.consecutiveQualifyingDays) : 0;
@@ -626,18 +706,34 @@ function WeightQuickLog({ goal }: { goal: Goal }) {
   const loggedToday = latestLog?.logDate === data.today;
   const todayPending = loggedToday && latestLog?.verificationStatus === "pending";
 
+  const applyPhoto = async (file: File | undefined | null) => {
+    if (!file) return;
+    if (!file.type.startsWith("image/")) {
+      toast({ kind: "info", title: "请选择图片文件" });
+      return;
+    }
+    const requestId = ++photoRequestRef.current;
+    setPhotoBusy(true);
+    try {
+      const compressed = await compressImageFile(file);
+      if (photoRequestRef.current === requestId) {
+        setPhoto(compressed);
+      }
+    } catch (error) {
+      if (photoRequestRef.current === requestId) {
+        notifyError(error, "照片处理失败，请重试");
+      }
+    } finally {
+      if (photoRequestRef.current === requestId) {
+        setPhotoBusy(false);
+      }
+    }
+  };
+
   const onPickPhoto = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     event.target.value = "";
-    if (!file) return;
-    setPhotoBusy(true);
-    try {
-      setPhoto(await compressImageFile(file));
-    } catch (error) {
-      notifyError(error, "照片处理失败，请重试");
-    } finally {
-      setPhotoBusy(false);
-    }
+    await applyPhoto(file);
   };
 
   const submit = async (event: FormEvent) => {
@@ -788,23 +884,57 @@ function WeightQuickLog({ goal }: { goal: Goal }) {
         onChange={onPickPhoto}
         className="hidden"
       />
-      <div className="mt-2 flex items-center gap-2">
+      <div
+        tabIndex={0}
+        aria-label="体重秤照片上传区，可拖入或粘贴图片"
+        onPaste={(event) => {
+          const items = Array.from(event.clipboardData?.items ?? []);
+          const imageItem = items.find((item) => item.type.startsWith("image/"));
+          if (!imageItem) return;
+          event.preventDefault();
+          void applyPhoto(imageItem.getAsFile());
+        }}
+        onDragOver={(event) => {
+          event.preventDefault();
+          if (!dragging) setDragging(true);
+        }}
+        onDragLeave={() => setDragging(false)}
+        onDrop={(event) => {
+          event.preventDefault();
+          setDragging(false);
+          void applyPhoto(event.dataTransfer?.files?.[0]);
+        }}
+        className={cn(
+          "mt-2 flex items-center gap-2 rounded-2xl border border-dashed px-3 py-2.5 outline-none transition-colors",
+          dragging
+            ? "border-amber-400 bg-amber-50/70 dark:border-amber-400/60 dark:bg-amber-400/10"
+            : verifierEnabled && !photo
+              ? "border-amber-300/80 bg-amber-50/50 dark:border-amber-400/30 dark:bg-amber-400/5"
+              : "border-stone-200 hover:border-stone-300 dark:border-slate-600 dark:hover:border-slate-500",
+        )}
+      >
         <button
           type="button"
-          onClick={() => fileInput.current?.click()}
+          onClick={(event) => {
+            event.stopPropagation();
+            fileInput.current?.click();
+          }}
           disabled={photoBusy}
           className={cn(
-            "press flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-semibold",
+            "press flex shrink-0 items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-semibold",
             verifierEnabled && !photo
-              ? "bg-amber-50 text-amber-700 dark:bg-amber-400/15 dark:text-amber-300"
+              ? "bg-amber-100 text-amber-700 dark:bg-amber-400/20 dark:text-amber-300"
               : "bg-stone-100 text-stone-600 dark:bg-slate-700/70 dark:text-slate-300",
           )}
         >
           <Camera size={14} aria-hidden />
           {photoBusy ? "处理中…" : verifierEnabled ? "拍体重秤照片（必填）" : "拍体重秤照片（可选）"}
         </button>
+        <span className="hidden min-w-0 flex-1 text-xs text-stone-400 lg:inline dark:text-slate-500">
+          电脑端可拖入图片，或点此后按 Ctrl+V 粘贴
+        </span>
         {photo && (
-          <img src={photo} alt="体重秤照片预览" className="size-11 rounded-xl object-cover ring-1 ring-stone-200 dark:ring-slate-600" />
+          <img src={photo} alt="体重秤照片预览" className="ml-auto size-11 shrink-0 rounded-xl object-cover ring-1 ring-stone-200 dark:ring-slate-600" />
         )}
       </div>
     </form>

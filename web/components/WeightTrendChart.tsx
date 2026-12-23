@@ -56,7 +56,7 @@ export function WeightTrendChart({ goal, logs }: { goal: Goal; logs: WeightLog[]
     <div className="relative">
       <svg
         viewBox={`0 0 ${width} ${height}`}
-        className="h-auto w-full touch-pan-y"
+        className="h-auto max-h-56 w-full touch-pan-y"
         role="img"
         aria-label={`体重趋势图，最近记录 ${latest ? formatWeight(latest.y) : "暂无"}`}
       >

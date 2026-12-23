@@ -33,6 +33,7 @@ export function WishesTab() {
   const { data, setBootstrap, toast, notifyError } = useApp();
   const now = useNow(60000);
   const [filter, setFilter] = useState<Filter>("pending");
+  const [bucketFilter, setBucketFilter] = useState<string>("all");
   const [creating, setCreating] = useState(false);
   const [panel, setPanel] = useState<Panel | null>(null);
   const [busy, setBusy] = useState(false);
@@ -90,25 +91,80 @@ export function WishesTab() {
     .filter((value) => Number.isFinite(value))
     .sort((a, b) => a - b)[0];
 
+  const bucketOptions = useMemo(() => {
+    const seen = new Map<string, string>();
+    for (const wish of data.wishes) {
+      const bucket = bucketById(data.buckets, wish.bucketId);
+      if (bucket) seen.set(bucket.id, bucket.name);
+    }
+    return [...seen.entries()].map(([id, name]) => ({ id, name }));
+  }, [data.wishes, data.buckets]);
+
+  const visibleWishes = bucketFilter === "all" ? lists[filter] : lists[filter].filter((wish) => wish.bucketId === bucketFilter);
+
   return (
     <div className="space-y-4">
       <button
         type="button"
         onClick={() => setCreating(true)}
-        className="press flex w-full items-center justify-center gap-2 rounded-[28px] bg-gradient-to-br from-amber-400 to-orange-500 py-4 text-base font-bold text-white shadow-[0_18px_40px_-18px_rgb(245_158_11/0.9)]"
+        className="press flex w-full items-center justify-center gap-2 rounded-[28px] bg-gradient-to-br from-amber-400 to-orange-500 py-4 text-base font-bold text-white shadow-[0_18px_40px_-18px_rgb(245_158_11/0.9)] lg:hidden"
       >
         <Plus size={20} strokeWidth={3} aria-hidden /> 记一个想买的东西
       </button>
 
-      <Segmented
-        value={filter}
-        onChange={setFilter}
-        options={[
-          { value: "pending", label: "待兑换", count: lists.pending.length },
-          { value: "redeemed", label: "已换到", count: lists.redeemed.length },
-          { value: "resisted", label: "已忍住", count: lists.resisted.length },
-        ]}
-      />
+      <div className="lg:flex lg:items-center lg:justify-between lg:gap-4">
+        <div className="lg:flex lg:min-w-0 lg:flex-1 lg:items-center lg:gap-3">
+          <div className="lg:w-80 lg:shrink-0">
+            <Segmented
+              value={filter}
+              onChange={setFilter}
+              options={[
+                { value: "pending", label: "待兑换", count: lists.pending.length },
+                { value: "redeemed", label: "已换到", count: lists.redeemed.length },
+                { value: "resisted", label: "已忍住", count: lists.resisted.length },
+              ]}
+            />
+          </div>
+          {data.wishes.length > 0 && bucketOptions.length > 1 && (
+            <div className="mt-2 flex flex-wrap gap-1.5 lg:mt-0">
+              <button
+                type="button"
+                onClick={() => setBucketFilter("all")}
+                className={cn(
+                  "press rounded-full px-2.5 py-1 text-xs font-semibold transition-colors",
+                  bucketFilter === "all"
+                    ? "bg-stone-900 text-white dark:bg-white dark:text-slate-900"
+                    : "bg-stone-100 text-stone-500 hover:bg-stone-200 dark:bg-slate-700/70 dark:text-slate-300 dark:hover:bg-slate-700",
+                )}
+              >
+                全部
+              </button>
+              {bucketOptions.map((option) => (
+                <button
+                  key={option.id}
+                  type="button"
+                  onClick={() => setBucketFilter(option.id)}
+                  className={cn(
+                    "press rounded-full px-2.5 py-1 text-xs font-semibold transition-colors",
+                    bucketFilter === option.id
+                      ? "bg-stone-900 text-white dark:bg-white dark:text-slate-900"
+                      : "bg-stone-100 text-stone-500 hover:bg-stone-200 dark:bg-slate-700/70 dark:text-slate-300 dark:hover:bg-slate-700",
+                  )}
+                >
+                  {option.name}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+        <button
+          type="button"
+          onClick={() => setCreating(true)}
+          className="btn-primary press hidden shrink-0 lg:inline-flex lg:min-h-10"
+        >
+          <Plus size={16} aria-hidden /> 记一个想买的东西
+        </button>
+      </div>
 
       {escrow.length > 0 && (
         <p className="tnum px-1 text-xs font-semibold text-stone-500 dark:text-slate-400">
@@ -118,7 +174,7 @@ export function WishesTab() {
       )}
 
       {filter === "resisted" && lists.resisted.length > 0 && (
-        <section className="card flex items-center justify-between bg-emerald-500 px-4 py-4 text-white dark:bg-emerald-600">
+        <section className="card flex items-center justify-between gap-4 bg-emerald-500 px-4 py-3 text-white lg:py-3.5 dark:bg-emerald-600">
           <div>
             <p className="text-xs font-semibold text-white/80">成功忍住</p>
             <p className="tnum mt-0.5 text-2xl font-black">{yuan(data.stats.totalResistedAmount)}</p>
@@ -133,7 +189,7 @@ export function WishesTab() {
       )}
 
       {filter === "redeemed" && reflection && reflection.totalReflected > 0 && (
-        <p className="tnum px-1 text-xs font-semibold text-stone-500 dark:text-slate-400">
+        <p className="tnum rounded-2xl bg-stone-100/80 px-3 py-2 text-xs font-semibold text-stone-500 lg:inline-block dark:bg-slate-800/60 dark:text-slate-400">
           消费复盘 · 超值率 {reflection.worthItRatePct ?? 0}%（超值 {reflection.worthItCount} / 一般 {reflection.mehCount} / 后悔{" "}
           {reflection.regretCount}）
         </p>
@@ -164,8 +220,11 @@ export function WishesTab() {
         </p>
       )}
 
-      <div className="space-y-3">
-        {lists[filter].map((wish) => (
+      <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3 xl:gap-4">
+        {visibleWishes.length === 0 && lists[filter].length > 0 && (
+          <p className="col-span-full px-1 text-sm text-stone-500 dark:text-slate-400">这个额度池下暂时没有心愿</p>
+        )}
+        {visibleWishes.map((wish) => (
           <WishCard
             key={wish.id}
             wish={wish}
@@ -283,12 +342,12 @@ function WishCard({
   return (
     <article
       className={cn(
-        "card flex gap-3 p-3",
+        "card card-hover flex h-full gap-3 p-3 md:flex-col md:justify-between",
         dimmed && "opacity-80",
         variant === "pending" && !cooling && affordable && "ring-2 ring-emerald-400/70 shadow-[0_0_0_6px_rgb(16_185_129/0.08)]",
       )}
     >
-      <div className="relative size-20 shrink-0 overflow-hidden rounded-2xl bg-stone-100 dark:bg-slate-700/60">
+      <div className="relative size-20 shrink-0 overflow-hidden rounded-2xl bg-stone-100 md:h-32 md:w-full dark:bg-slate-700/60">
         {imageValid ? (
           <img
             src={wish.imageUrl}
@@ -305,7 +364,7 @@ function WishCard({
           </span>
         )}
       </div>
-      <div className="min-w-0 flex-1">
+      <div className="flex min-w-0 flex-1 flex-col md:w-full">
         <div className="flex items-start justify-between gap-2">
           <h3 className="truncate text-[15px] font-bold">{wish.title}</h3>
           <span className="tnum shrink-0 text-base font-black text-amber-600 dark:text-amber-300">{yuan(wish.price)}</span>
@@ -418,6 +477,7 @@ function WishCard({
           </p>
         )}
 
+        <div className="mt-auto">
         {wish.note && variant === "pending" && (
           <p className="mt-1.5 line-clamp-2 text-xs text-stone-500 dark:text-slate-400">{wish.note}</p>
         )}
@@ -432,6 +492,7 @@ function WishCard({
             </button>
           </div>
         )}
+        </div>
       </div>
     </article>
   );

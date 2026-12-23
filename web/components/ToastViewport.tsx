@@ -29,7 +29,7 @@ export function ToastViewport() {
   return (
     <div
       aria-live="polite"
-      className="pointer-events-none fixed inset-x-0 top-0 z-[80] flex flex-col items-center gap-2 px-4 pt-[max(env(safe-area-inset-top),12px)]"
+      className="pointer-events-none fixed inset-x-0 top-0 z-[80] flex flex-col items-center gap-2 px-4 pt-[max(env(safe-area-inset-top),12px)] sm:inset-x-auto sm:right-6 sm:top-5 sm:items-end sm:px-0"
     >
       {toasts.map((item) => {
         const meta = KIND_META[item.kind];

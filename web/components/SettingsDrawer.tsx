@@ -1,9 +1,9 @@
-import { Archive, ArchiveRestore, ChevronDown, ChevronUp, Download, KeyRound, LogOut, Pencil, Plus, Settings, X } from "lucide-react";
+import { Archive, ArchiveRestore, ChevronDown, ChevronUp, Download, KeyRound, LogOut, Monitor, Moon, Pencil, Plus, Settings, Sun, X } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
 import type { ActionItem, Bucket, LedgerEntry, LedgerType } from "../../shared/types";
 import { api, ApiError, authApi, exportApi } from "../api";
 import { clearQueue } from "../offlineQueue";
-import { useApp } from "../store";
+import { useApp, useTheme, type ThemeMode } from "../store";
 import { bucketColorClass, bucketName, BucketIcon, cn, formatDateTimeLabel, sortByOrder, yuan } from "../utils";
 import { ActionFormModal } from "./ActionFormModal";
 import { BucketFormModal } from "./BucketFormModal";
@@ -12,8 +12,15 @@ import { Segmented } from "./Segmented";
 
 type Section = "buckets" | "actions" | "ledger";
 
+const THEME_OPTIONS: Array<{ value: ThemeMode; label: string; icon: typeof Sun }> = [
+  { value: "system", label: "跟随系统", icon: Monitor },
+  { value: "light", label: "浅色", icon: Sun },
+  { value: "dark", label: "深色", icon: Moon },
+];
+
 export function SettingsDrawer({ onClose }: { onClose: () => void }) {
   const { data, setBootstrap, toast, notifyError, auth, setAuth } = useApp();
+  const { mode, setMode } = useTheme();
   const [section, setSection] = useState<Section>("buckets");
   const [bucketModal, setBucketModal] = useState<{ bucket?: Bucket } | null>(null);
   const [actionModal, setActionModal] = useState<{ action?: ActionItem } | null>(null);
@@ -155,7 +162,7 @@ export function SettingsDrawer({ onClose }: { onClose: () => void }) {
   return (
     <div className="fixed inset-0 z-[60] flex justify-end bg-slate-950/45 backdrop-blur-[2px]" onClick={onClose} role="dialog" aria-modal="true" aria-label="设置">
       <aside
-        className="card flex h-full w-full max-w-md flex-col rounded-none border-y-0 border-r-0 animate-toast-in sm:rounded-l-3xl"
+        className="card flex h-full w-full max-w-md flex-col rounded-none border-y-0 border-r-0 animate-toast-in sm:max-w-lg sm:rounded-l-3xl"
         onClick={(event) => event.stopPropagation()}
       >
         <header className="safe-top flex items-center justify-between border-b border-stone-200/70 px-5 py-4 dark:border-slate-700/60">
@@ -193,6 +200,30 @@ export function SettingsDrawer({ onClose }: { onClose: () => void }) {
               { value: "ledger", label: "账本" },
             ]}
           />
+          <div className="card-soft mt-3 flex gap-1 rounded-2xl p-1" role="radiogroup" aria-label="外观">
+            {THEME_OPTIONS.map((option) => {
+              const Icon = option.icon;
+              const active = mode === option.value;
+              return (
+                <button
+                  key={option.value}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  onClick={() => setMode(option.value)}
+                  className={cn(
+                    "press flex min-h-9 flex-1 items-center justify-center gap-1.5 rounded-xl px-2 text-xs font-semibold transition-colors",
+                    active
+                      ? "bg-white text-stone-900 shadow-card dark:bg-slate-900 dark:text-white"
+                      : "text-stone-500 hover:text-stone-800 dark:text-slate-400 dark:hover:text-slate-100",
+                  )}
+                >
+                  <Icon size={14} aria-hidden />
+                  {option.label}
+                </button>
+              );
+            })}
+          </div>
         </div>
 
         <div className="flex-1 overflow-y-auto px-5 py-4">

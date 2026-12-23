@@ -31,10 +31,18 @@ export function LoginView() {
   };
 
   return (
-    <div className="flex min-h-dvh items-center justify-center px-4 py-10">
+    <div className="relative flex min-h-dvh items-center justify-center overflow-hidden px-4 py-10">
+      <div
+        className="pointer-events-none absolute -top-32 left-1/2 size-[520px] -translate-x-1/2 rounded-full bg-amber-200/40 blur-3xl dark:bg-amber-500/10"
+        aria-hidden
+      />
+      <div
+        className="pointer-events-none absolute -bottom-40 right-1/4 size-[420px] rounded-full bg-orange-200/30 blur-3xl dark:bg-orange-500/5"
+        aria-hidden
+      />
       <form
         onSubmit={submit}
-        className="card w-full max-w-sm animate-pop p-7 text-center"
+        className="card relative w-full max-w-sm animate-pop p-7 text-center sm:max-w-md sm:p-9"
         aria-label="登录"
       >
         <span className="mx-auto grid size-16 place-items-center rounded-2xl bg-gradient-to-br from-amber-400 to-orange-500 text-white shadow-[0_12px_28px_-10px_rgb(245_158_11/0.9)]">

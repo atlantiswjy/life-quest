@@ -35,6 +35,8 @@ export function GoalsTab() {
 
   const active = sortByOrder(data.goals).filter((goal) => goal.status === "active");
   const archived = sortByOrder(data.goals).filter((goal) => goal.status !== "active");
+  const weightGoals = active.filter((goal) => goal.category === "weight");
+  const otherGoals = active.filter((goal) => goal.category !== "weight");
 
   const run = async (task: () => Promise<void>) => {
     if (busy) return;
@@ -74,9 +76,17 @@ export function GoalsTab() {
         />
       )}
 
-      {active.map((goal) => (
+      {weightGoals.map((goal) => (
         <GoalCard key={goal.id} goal={goal} onPanel={setPanel} />
       ))}
+
+      {otherGoals.length > 0 && (
+        <div className="space-y-4 lg:grid lg:grid-cols-2 lg:items-start lg:gap-5 lg:space-y-0">
+          {otherGoals.map((goal) => (
+            <GoalCard key={goal.id} goal={goal} onPanel={setPanel} />
+          ))}
+        </div>
+      )}
 
       {archived.length > 0 && (
         <section className="pt-2">
@@ -91,7 +101,7 @@ export function GoalsTab() {
             {showArchived ? <ChevronUp size={16} aria-hidden /> : <ChevronDown size={16} aria-hidden />}
           </button>
           {showArchived && (
-            <div className="mt-2 space-y-2">
+            <div className="mt-2 space-y-2 md:grid md:grid-cols-2 md:gap-3 md:space-y-0">
               {archived.map((goal) => (
                 <div key={goal.id} className="card flex items-center justify-between gap-3 px-4 py-3">
                   <div className="flex min-w-0 items-center gap-2">
@@ -275,7 +285,7 @@ function GoalCard({ goal, onPanel }: { goal: Goal; onPanel: (panel: Panel) => vo
   const accent = `bucket-solid ${bucketColorClass(goal.color)}`;
 
   return (
-    <article className="card overflow-hidden">
+    <article className={cn("card overflow-hidden", isWeight && "w-full")}>
       <header className="px-4 pt-4">
         <div className="flex items-start justify-between gap-3">
           <div className="flex min-w-0 items-center gap-2.5">
@@ -313,25 +323,29 @@ function GoalCard({ goal, onPanel }: { goal: Goal; onPanel: (panel: Panel) => vo
       </header>
 
       {isWeight && (
-        <div className="px-4 pt-3">
-          <WeightTrendChart goal={goal} logs={logs} />
-          {logs.length > 0 && <WeightLogList logs={logs} onPanel={onPanel} />}
-          <div className="mt-3 flex items-center justify-between text-xs">
-            <span className="font-semibold text-stone-500 dark:text-slate-400">阶段关卡</span>
-            {nextMilestone && (
-              <span className="text-stone-400 dark:text-slate-500">下一关：{nextMilestone.title}</span>
-            )}
+        <div className="px-4 pt-3 lg:grid lg:grid-cols-12 lg:items-start lg:gap-6">
+          <div className="lg:col-span-7">
+            <WeightTrendChart goal={goal} logs={logs} />
+            {logs.length > 0 && <WeightLogList logs={logs} onPanel={onPanel} />}
           </div>
-          <ol className="mt-2 space-y-1.5">
-            {sortByOrder(goal.milestones).map((milestone) => (
-              <MilestoneRow
-                key={milestone.id}
-                milestone={milestone}
-                goal={goal}
-                onPanel={onPanel}
-              />
-            ))}
-          </ol>
+          <div className="mt-4 lg:col-span-5 lg:mt-0">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-semibold text-stone-500 dark:text-slate-400">阶段关卡</span>
+              {nextMilestone && (
+                <span className="text-stone-400 dark:text-slate-500">下一关：{nextMilestone.title}</span>
+              )}
+            </div>
+            <ol className="mt-2 space-y-1.5">
+              {sortByOrder(goal.milestones).map((milestone) => (
+                <MilestoneRow
+                  key={milestone.id}
+                  milestone={milestone}
+                  goal={goal}
+                  onPanel={onPanel}
+                />
+              ))}
+            </ol>
+          </div>
         </div>
       )}
 
