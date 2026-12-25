@@ -65,6 +65,8 @@ export interface Milestone {
   submittedAt: string | null;
   submissionNote: string;
   evidenceUrl: string;
+  hasEvidencePhoto?: boolean;
+  evidencePhotoUrl?: string | null;
   reviewNote: string;
   sortOrder: number;
   spec: TaskSpec;
@@ -185,6 +187,8 @@ export interface FocusTask {
   submittedAt: string | null;
   submissionNote: string;
   evidenceUrl: string;
+  hasEvidencePhoto?: boolean;
+  evidencePhotoUrl?: string | null;
   reviewNote: string;
   completedAt: string | null;
   updatedAt: string;

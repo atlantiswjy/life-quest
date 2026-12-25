@@ -331,6 +331,42 @@ export function isPublicIpAddress(address: string): boolean {
 }
 
 const RESTRICTED_HOST_SUFFIXES = ['.localhost', '.local', '.internal', '.lan', '.home.arpa'];
+const SENSITIVE_URL_PARAM_RE =
+  /(?:^|[_-])(access[_-]?token|id[_-]?token|refresh[_-]?token|auth[_-]?token|token|api[_-]?key|apikey|secret|password|passwd|pwd|auth|authorization|jwt|session|session[_-]?id|sid|sig|signature|credential|credentials|private[_-]?key|client[_-]?secret|x-amz-security-token|x-amz-signature|x-goog-signature|key)$/i;
+
+function hasSensitiveParams(rawPairs: string): boolean {
+  if (!rawPairs) return false;
+  const cleaned = rawPairs.replace(/^[?#]+/, '');
+  const candidates = [cleaned];
+  try {
+    const decoded = decodeURIComponent(cleaned);
+    if (decoded !== cleaned) candidates.push(decoded);
+  } catch {
+    // Keep raw candidate if percent-encoding is malformed.
+  }
+  for (const candidate of candidates) {
+    for (const part of candidate.split(/[?&;]/)) {
+      if (!part) continue;
+      const eqIdx = part.indexOf('=');
+      const rawKey = eqIdx >= 0 ? part.slice(0, eqIdx) : part;
+      let key = rawKey.trim();
+      try {
+        key = decodeURIComponent(key.replace(/\+/g, ' ')).trim();
+      } catch {
+        // Keep raw key if malformed.
+      }
+      if (key && SENSITIVE_URL_PARAM_RE.test(key)) return true;
+    }
+  }
+  return false;
+}
+
+function hasUrlCredentials(parsed: URL): boolean {
+  if (parsed.username || parsed.password) return true;
+  if (parsed.search && hasSensitiveParams(parsed.search)) return true;
+  if (parsed.hash && parsed.hash.includes('=') && hasSensitiveParams(parsed.hash)) return true;
+  return false;
+}
 
 export function sanitizeSafePublicHttpUrl(rawUrl: string | null | undefined): string {
   const trimmed = (rawUrl ?? '').trim();
@@ -342,7 +378,7 @@ export function sanitizeSafePublicHttpUrl(rawUrl: string | null | undefined): st
     return '';
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
-  if (parsed.username || parsed.password) return '';
+  if (hasUrlCredentials(parsed)) return '';
   const hostname = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
   if (!hostname) return '';
   if (

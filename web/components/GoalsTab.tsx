@@ -1,5 +1,5 @@
 import { Archive, ArchiveRestore, Camera, Check, ChevronDown, ChevronUp, Crown, Lock, Pencil, Plus, Target, Trash2, Trophy } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import type { Goal, Milestone, WeightLog } from "../../shared/types";
 import { api, rest } from "../api";
 import { useApp } from "../store";
@@ -7,6 +7,7 @@ import { bucketById, bucketColorClass, cn, formatWeight, sortByOrder, yuan } fro
 import { ConfirmDialog } from "./ConfirmDialog";
 import { CopyPromptButton } from "./CopyPromptButton";
 import { EmptyState } from "./EmptyState";
+import { EvidencePhotoInput, type EvidencePhotoInputHandle } from "./EvidencePhotoInput";
 import { GoalFormModal } from "./GoalFormModal";
 import { MilestoneFormModal } from "./MilestoneFormModal";
 import { Modal } from "./Modal";
@@ -20,7 +21,8 @@ type Panel =
   | { kind: "claim"; milestone: Milestone }
   | { kind: "restore"; goal: Goal }
   | { kind: "submit"; milestone: Milestone }
-  | { kind: "photo"; log: WeightLog };
+  | { kind: "photo"; log: WeightLog }
+  | { kind: "milestonePhoto"; milestone: Milestone };
 
 const VERIFICATION_BADGES: Record<WeightLog["verificationStatus"], { label: string; className: string }> = {
   verified: { label: "已核验", className: "bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300" },
@@ -233,6 +235,15 @@ export function GoalsTab() {
           />
         </Modal>
       )}
+      {panel?.kind === "milestonePhoto" && (
+        <Modal title="凭证截图" onClose={() => setPanel(null)}>
+          <img
+            src={rest.milestonePhotoUrl(panel.milestone.id)}
+            alt="凭证截图"
+            className="max-h-[60dvh] w-full rounded-2xl object-contain"
+          />
+        </Modal>
+      )}
     </div>
   );
 }
@@ -241,15 +252,19 @@ function MilestoneSubmitModal({ milestone, onClose }: { milestone: Milestone; on
   const { setBootstrap, toast, notifyError } = useApp();
   const [note, setNote] = useState(milestone.submissionNote ?? "");
   const [evidenceUrl, setEvidenceUrl] = useState(milestone.evidenceUrl ?? "");
+  const [photo, setPhoto] = useState<string | null>(null);
+  const [photoBusy, setPhotoBusy] = useState(false);
   const [busy, setBusy] = useState(false);
+  const photoInputRef = useRef<EvidencePhotoInputHandle>(null);
 
   const submit = async () => {
-    if (busy) return;
+    if (busy || photoBusy) return;
     setBusy(true);
     try {
       const result = await rest.submitMilestone(milestone.id, {
         note: note.trim() || undefined,
         evidenceUrl: evidenceUrl.trim() || undefined,
+        photoBase64: photo ?? undefined,
       });
       setBootstrap(result.bootstrap);
       toast({ kind: "info", title: "已提交验收", detail: milestone.title });
@@ -263,7 +278,7 @@ function MilestoneSubmitModal({ milestone, onClose }: { milestone: Milestone; on
 
   return (
     <Modal title="提交验收" onClose={onClose}>
-      <div className="space-y-3">
+      <div className="space-y-3" onPaste={(event) => photoInputRef.current?.handlePaste(event)}>
         <p className="text-sm text-stone-500 dark:text-slate-400">「{milestone.title}」完成后提交给裁判验收。</p>
         <input
           value={note}
@@ -279,8 +294,15 @@ function MilestoneSubmitModal({ milestone, onClose }: { milestone: Milestone; on
           className="input"
           aria-label="成果链接"
         />
-        <button type="button" className="btn-emerald w-full" onClick={submit} disabled={busy}>
-          {busy ? "提交中…" : "确认提交"}
+        <EvidencePhotoInput
+          ref={photoInputRef}
+          value={photo}
+          onChange={setPhoto}
+          disabled={busy}
+          onBusyChange={setPhotoBusy}
+        />
+        <button type="button" className="btn-emerald w-full" onClick={submit} disabled={busy || photoBusy}>
+          {busy ? "提交中…" : photoBusy ? "图片处理中…" : "确认提交"}
         </button>
       </div>
     </Modal>
@@ -517,6 +539,16 @@ function MilestoneRow({
           <p className="mt-1 text-xs font-semibold text-rose-600 dark:text-rose-300">
             需补充：{milestone.reviewNote || "请补充说明后重新提交"}
           </p>
+        )}
+        {milestone.hasEvidencePhoto && (
+          <button
+            type="button"
+            onClick={() => onPanel({ kind: "milestonePhoto", milestone })}
+            className="press mt-1 inline-flex items-center gap-1 rounded-full bg-white/80 px-2 py-0.5 text-[11px] font-semibold text-stone-500 hover:text-stone-800 dark:bg-slate-700/70 dark:text-slate-300 dark:hover:text-white"
+          >
+            <Camera size={11} aria-hidden />
+            凭证截图
+          </button>
         )}
         {spec.instruction && (
           <p className="mt-1.5 text-xs leading-relaxed text-stone-500 dark:text-slate-400">{spec.instruction}</p>

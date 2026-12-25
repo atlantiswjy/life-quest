@@ -73,6 +73,8 @@ def request_bytes(
     *,
     api_key: str | None = None,
     timeout: int = DEFAULT_TIMEOUT,
+    max_bytes: int | None = None,
+    allowed_content_types: tuple[str, ...] | None = None,
 ) -> tuple[bytes, str]:
     headers = {
         "Accept": "application/octet-stream",
@@ -82,7 +84,23 @@ def request_bytes(
         headers["Authorization"] = f"Bearer {api_key}"
     request = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(request, timeout=timeout) as response:
-        return response.read(), response.headers.get_content_type()
+        content_type = str(response.headers.get_content_type() or "").split(";", 1)[0].strip().lower()
+        if allowed_content_types is not None and content_type not in allowed_content_types:
+            raise ValueError(f"disallowed content type: {content_type or 'unknown'}")
+        if max_bytes is not None:
+            raw_length = response.headers.get("Content-Length")
+            if raw_length is not None:
+                try:
+                    if int(raw_length) > max_bytes:
+                        raise ValueError(f"response exceeds max_bytes ({max_bytes})")
+                except ValueError as error:
+                    if "exceeds max_bytes" in str(error):
+                        raise
+            body = response.read(max_bytes + 1)
+            if len(body) > max_bytes:
+                raise ValueError(f"response exceeds max_bytes ({max_bytes})")
+            return body, content_type
+        return response.read(), content_type
 
 
 def is_transient_error(error: BaseException) -> bool:

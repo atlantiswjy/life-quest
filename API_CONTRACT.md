@@ -49,7 +49,8 @@ Additionally (in all modes):
   - `DELETE /api/checkins/:id`
   - (In self-serve mode only: `POST/PATCH/DELETE /api/actions`)
 - Focus tasks:
-  - `POST /api/focus-tasks/:id/submit` -> `{ note?, evidenceUrl? }`
+  - `POST /api/focus-tasks/:id/submit` -> `{ note?, evidenceUrl?, photoBase64? }` (optional validated PNG/JPEG/WebP screenshot, globally deduped against reuse on different tasks)
+  - `GET /api/focus-tasks/:id/photo` (player auth) / `GET /api/verifier/focus-tasks/:id/photo` (verifier Bearer auth)
   - `POST /api/focus-tasks/:id/withdraw` -> moves `'pending_review'` back to `'active'` (clears `submittedAt`, keeps draft `submissionNote`) -> `{ focusTask, bootstrap }`
   - `POST /api/focus-tasks/:id/dismiss` -> `{ reason?: string }` -> marks `'active'` or `'pending_review'` task as `'dismissed'` (¥0, tombstoned against future syncs, queued for Multica sync-back) -> `{ focusTask, bootstrap }`
   - `POST /api/focus-tasks/:id/restore` -> restores `'dismissed'` task to `'active'` -> `{ focusTask, bootstrap }`
@@ -60,7 +61,7 @@ Additionally (in all modes):
   - `POST /api/radar-projects/:id/dismiss` -> `{ reason?: string }` -> marks project `playerDismissed = true` (tombstoned against syncs, dismisses its active/pending focus tasks, queued for Multica sync-back) -> `{ radarProject, bootstrap }`
   - `POST /api/radar-projects/:id/restore` -> restores project `playerDismissed = false` -> `{ radarProject, bootstrap }`
 - Weight photo weigh-in: `POST /api/goals/:id/weight`, `GET /api/weight-logs/:id/photo`
-- Milestones: `POST /api/milestones/:id/submit` (in self-serve mode only: CRUD & `complete`)
+- Milestones: `POST /api/milestones/:id/submit` (`{ note?, evidenceUrl?, photoBase64? }`), `GET /api/milestones/:id/photo` / `GET /api/verifier/milestones/:id/photo` (in self-serve mode only: CRUD & `complete`)
 - Buckets & transfers: `POST/PATCH /api/buckets`, `POST /api/buckets/transfer`
 - Wishes: `POST /api/wishes`, `POST /api/wishes/parse-link`, `PATCH /api/wishes/:id`, `POST /api/wishes/:id/redeem`, `POST /api/wishes/:id/resist`, `POST /api/wishes/:id/reflect`, `DELETE /api/wishes/:id`
 
@@ -74,9 +75,9 @@ Requires `Authorization: Bearer <VERIFIER_API_KEY>` (constant-time compare; 503 
   - `POST /api/verifier/goals/:id/milestones` / `PATCH /api/verifier/milestones/:id` / `DELETE /api/verifier/milestones/:id`
   - `PATCH /api/verifier/wishes/:id` / `DELETE /api/verifier/wishes/:id`
 - Review & settlement:
-  - `POST /api/verifier/milestones/:id/approve` & `reject`
-  - `POST /api/verifier/weight-logs/:id/approve` & `reject`
-  - `POST /api/verifier/focus-tasks/:id/approve` & `reject`
+  - `POST /api/verifier/milestones/:id/approve` & `reject` (requires `pending_review`; accepts optional `expectedSubmittedAt` optimistic lock -> 409 `STALE_SUBMISSION`)
+  - `POST /api/verifier/weight-logs/:id/approve` & `reject` (requires `pending`; accepts optional `expectedCreatedAt` optimistic lock -> 409 `STALE_SUBMISSION`)
+  - `POST /api/verifier/focus-tasks/:id/approve` & `reject` (requires `pending_review`; accepts optional `expectedSubmittedAt` optimistic lock -> 409 `STALE_SUBMISSION`)
   - `POST /api/verifier/revenue` & `POST /api/verifier/revenue/refund`
   - `POST /api/verifier/sync-projects` -> `{ projects, focusTasks?, replaceFocusTasks?, syncSource? }` (preserves `pending_review`/`completed`/`dismissed` focus tasks, `playerDismissed` radar projects, and active snooze/checklist state)
   - `GET /api/verifier/dismissals` -> returns unsynced player-dismissed `focusTasks` and `radarProjects` (`dismiss_synced_at IS NULL`) for two-way sync back to Multica

@@ -43,6 +43,7 @@ import {
   dismissRadarProject,
   exportData,
   getBootstrap,
+  getEvidencePhoto,
   getVerifierDismissals,
   getVerifierPending,
   getWeightPhoto,
@@ -200,7 +201,7 @@ const weightLogSchema = z.object({
   weightKg: z.number().finite().min(25).max(300),
   date: z.string().optional(),
   note: z.string().max(500).optional(),
-  photoBase64: z.string().max(8_000_000).optional(),
+  photoBase64: z.string().max(9_000_000).optional(),
 });
 
 const milestoneInputSchema = z.object({
@@ -287,6 +288,7 @@ const parseLinkSchema = z.object({
 const submitSchema = z.object({
   note: z.string().max(2000).optional(),
   evidenceUrl: z.string().max(2048).optional(),
+  photoBase64: z.string().max(9_000_000).optional(),
 });
 
 const radarCategorySchema = z.enum(['urgent', 'ops', 'dev', 'creative', 'life']);
@@ -301,22 +303,27 @@ const evidenceApproveSchema = z.object({
 
 const milestoneApproveSchema = evidenceApproveSchema.extend({
   splitRelease: z.boolean().optional(),
+  expectedSubmittedAt: z.string().trim().min(1).max(64).optional(),
 });
 
 const rejectSchema = z.object({
   reason: z.string().trim().min(1).max(2000),
   verifiedBy: z.string().trim().max(200).optional(),
+  expectedSubmittedAt: z.string().trim().min(1).max(64).optional(),
+  expectedCreatedAt: z.string().trim().min(1).max(64).optional(),
 });
 
 const weightApproveSchema = z.object({
   verifiedWeightKg: z.number().finite().min(25).max(300).optional(),
   verifiedBy: z.string().trim().max(200).optional(),
   note: z.string().max(2000).optional(),
+  expectedCreatedAt: z.string().trim().min(1).max(64).optional(),
 });
 
 const focusTaskApproveSchema = evidenceApproveSchema.extend({
   includeStarterBonus: z.boolean().optional(),
   splitRelease: z.boolean().optional(),
+  expectedSubmittedAt: z.string().trim().min(1).max(64).optional(),
 });
 
 const revenueSchema = z.object({
@@ -514,9 +521,13 @@ export function createApp(options: CreateAppOptions = {}): Express {
   });
 
   const standardJsonParser = express.json({ limit: '2mb' });
-  const photoJsonParser = express.json({ limit: '8mb' });
+  const photoJsonParser = express.json({ limit: '10mb' });
   app.use((req, res, next) => {
-    if (req.method === 'POST' && /^\/api\/goals\/[^/]+\/weight\/?$/.test(req.path)) {
+    if (
+      req.method === 'POST' &&
+      (/^\/api\/goals\/[^/]+\/weight\/?$/.test(req.path) ||
+        /^\/api\/(focus-tasks|milestones)\/[^/]+\/submit\/?$/.test(req.path))
+    ) {
       photoJsonParser(req, res, next);
     } else {
       standardJsonParser(req, res, next);
@@ -611,15 +622,23 @@ export function createApp(options: CreateAppOptions = {}): Express {
     res.json({ ok: true });
   });
 
-  const sendWeightPhoto = (res: Response, weightLogId: string) => {
-    const photo = getWeightPhoto(db, weightLogId);
+  const sendPhoto = (
+    res: Response,
+    photo: { buffer: Buffer; mime: string } | null,
+    notFoundMessage = '照片不存在',
+  ) => {
     if (!photo) {
-      res.status(404).json({ error: 'PHOTO_NOT_FOUND', message: '体重秤照片不存在' });
+      res.status(404).json({ error: 'PHOTO_NOT_FOUND', message: notFoundMessage });
       return;
     }
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, no-store');
     res.setHeader('Content-Type', photo.mime);
-    res.setHeader('Cache-Control', 'private, max-age=3600');
     res.status(200).send(photo.buffer);
+  };
+
+  const sendWeightPhoto = (res: Response, weightLogId: string) => {
+    sendPhoto(res, getWeightPhoto(db, weightLogId), '体重秤照片不存在');
   };
 
   const requireVerifier: RequestHandler = (req, res, next) => {
@@ -753,6 +772,14 @@ export function createApp(options: CreateAppOptions = {}): Express {
     sendWeightPhoto(res, String(req.params.id));
   });
 
+  app.get('/api/verifier/focus-tasks/:id/photo', (req, res) => {
+    sendPhoto(res, getEvidencePhoto(db, 'focus_task', String(req.params.id)));
+  });
+
+  app.get('/api/verifier/milestones/:id/photo', (req, res) => {
+    sendPhoto(res, getEvidencePhoto(db, 'milestone', String(req.params.id)));
+  });
+
   app.post('/api/verifier/milestones/:id/approve', (req, res) => {
     const body = milestoneApproveSchema.parse(req.body ?? {});
     res.json(
@@ -858,6 +885,14 @@ export function createApp(options: CreateAppOptions = {}): Express {
 
   app.get('/api/weight-logs/:id/photo', (req, res) => {
     sendWeightPhoto(res, String(req.params.id));
+  });
+
+  app.get('/api/focus-tasks/:id/photo', (req, res) => {
+    sendPhoto(res, getEvidencePhoto(db, 'focus_task', String(req.params.id)));
+  });
+
+  app.get('/api/milestones/:id/photo', (req, res) => {
+    sendPhoto(res, getEvidencePhoto(db, 'milestone', String(req.params.id)));
   });
 
   app.post('/api/actions', requireSelfServeOrReferee, (req, res) => {

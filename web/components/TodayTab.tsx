@@ -35,6 +35,8 @@ import {
 import { ActionFormModal } from "./ActionFormModal";
 import { BucketBadge } from "./BucketBadge";
 import { CopyPromptButton } from "./CopyPromptButton";
+import { EvidencePhotoInput, type EvidencePhotoInputHandle } from "./EvidencePhotoInput";
+import { Modal } from "./Modal";
 import { TransferModal } from "./TransferModal";
 
 const RADAR_GROUPS: Array<{ health: RadarHealth; label: string; dot: string }> = [
@@ -361,7 +363,7 @@ export function TodayTab() {
       {pendingReviewTotal > 0 && (
         <p className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-2xl bg-stone-100/80 px-4 py-2.5 text-xs font-semibold text-stone-500 dark:bg-slate-800/60 dark:text-slate-400">
           <Hourglass size={13} className="shrink-0 text-amber-500 dark:text-amber-300" aria-hidden />
-          <span>有 {pendingReviewTotal} 项等待核验 · 每 4 小时自动核验，或直接发消息给我立刻审</span>
+          <span>有 {pendingReviewTotal} 项等待核验 · 每 5 分钟自动核验（代码/看板自动核实，外部任务附截图自动识图放行）</span>
         </p>
       )}
 
@@ -713,6 +715,10 @@ function FocusTaskList({
   const [openId, setOpenId] = useState<string | null>(null);
   const [note, setNote] = useState("");
   const [evidenceUrl, setEvidenceUrl] = useState("");
+  const [photo, setPhoto] = useState<string | null>(null);
+  const [photoBusy, setPhotoBusy] = useState(false);
+  const [photoPreview, setPhotoPreview] = useState<FocusTask | null>(null);
+  const photoInputRef = useRef<EvidencePhotoInputHandle>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [stepBusyId, setStepBusyId] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
@@ -722,17 +728,20 @@ function FocusTaskList({
   const [dismissReason, setDismissReason] = useState("");
 
   const submit = async (task: FocusTask) => {
-    if (busyId) return;
+    if (busyId || photoBusy) return;
     setBusyId(task.id);
     try {
       const result = await rest.submitFocusTask(task.id, {
         note: note.trim() || undefined,
         evidenceUrl: evidenceUrl.trim() || undefined,
+        photoBase64: photo ?? undefined,
       });
       setBootstrap(result.bootstrap);
       setOpenId(null);
       setNote("");
       setEvidenceUrl("");
+      setPhoto(null);
+      setPhotoBusy(false);
       toast({ kind: "info", title: "已提交验收", detail: task.title });
     } catch (error) {
       notifyError(error);
@@ -794,6 +803,8 @@ function FocusTaskList({
       setOpenId(task.id);
       setNote(result.focusTask.submissionNote ?? "");
       setEvidenceUrl(result.focusTask.evidenceUrl ?? "");
+      setPhoto(null);
+      setPhotoBusy(false);
       toast({ kind: "info", title: "已撤回，可修改后重新提交", detail: task.title });
     } catch (error) {
       notifyError(error);
@@ -825,6 +836,8 @@ function FocusTaskList({
         setOpenId(null);
         setNote("");
         setEvidenceUrl("");
+        setPhoto(null);
+        setPhotoBusy(false);
       }
       toast({ kind: "info", title: "已标记弃用，不会再提醒（后台将同步关闭看板对应事项）", detail: task.title });
     } catch (error) {
@@ -921,23 +934,44 @@ function FocusTaskList({
     </div>
   );
 
+  const renderPendingPhoto = (task: FocusTask) => {
+    if (task.status !== "pending_review" || !task.hasEvidencePhoto) return null;
+    return (
+      <button
+        type="button"
+        onClick={() => setPhotoPreview(task)}
+        className="press mt-1.5 inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-100 dark:bg-emerald-500/15 dark:text-emerald-300 dark:hover:bg-emerald-500/25"
+      >
+        <Camera size={12} aria-hidden />
+        已附凭证截图
+      </button>
+    );
+  };
+
   const openSubmit = (task: FocusTask, open: boolean) => {
     if (open) {
       setOpenId(null);
       setNote("");
       setEvidenceUrl("");
+      setPhoto(null);
+      setPhotoBusy(false);
       return;
     }
     setOpenId(task.id);
     setNote(task.submissionNote ?? "");
     setEvidenceUrl(task.evidenceUrl ?? "");
+    setPhoto(null);
+    setPhotoBusy(false);
   };
 
   const renderSubmitForm = (task: FocusTask) => {
     const steps = task.spec?.steps ?? [];
     const checkedCount = (task.completedStepIndexes ?? []).filter((index) => index >= 0 && index < steps.length).length;
     return (
-      <div className="mt-3 space-y-2 border-t border-stone-100 pt-3 dark:border-slate-700/60">
+      <div
+        className="mt-3 space-y-2 border-t border-stone-100 pt-3 dark:border-slate-700/60"
+        onPaste={(event) => photoInputRef.current?.handlePaste(event)}
+      >
         {steps.length > 0 && (
           <p className="text-[11px] font-medium text-stone-400 dark:text-slate-500">
             已勾选 {checkedCount}/{steps.length} 步
@@ -963,12 +997,19 @@ function FocusTaskList({
           className="input py-2 text-sm"
           aria-label="成果链接"
         />
+        <EvidencePhotoInput
+          ref={photoInputRef}
+          value={photo}
+          onChange={setPhoto}
+          disabled={busyId === task.id}
+          onBusyChange={setPhotoBusy}
+        />
         <div className="flex gap-2">
           <button type="button" className="btn-soft flex-1" onClick={() => setOpenId(null)} disabled={busyId === task.id}>
             收起
           </button>
-          <button type="button" className="btn-emerald flex-1" onClick={() => void submit(task)} disabled={busyId === task.id}>
-            {busyId === task.id ? "提交中…" : "确认提交"}
+          <button type="button" className="btn-emerald flex-1" onClick={() => void submit(task)} disabled={busyId === task.id || photoBusy}>
+            {busyId === task.id ? "提交中…" : photoBusy ? "图片处理中…" : "确认提交"}
           </button>
         </div>
       </div>
@@ -1127,6 +1168,7 @@ function FocusTaskList({
                   <p className="mt-1 text-sm leading-relaxed text-stone-600 dark:text-slate-300">{spec.instruction}</p>
                 )}
                 {renderBadges(primary)}
+                {renderPendingPhoto(primary)}
                 {waiting && (
                   <p className="mt-2 rounded-xl bg-amber-50/80 px-2.5 py-1.5 text-xs font-semibold text-amber-700 dark:bg-amber-400/10 dark:text-amber-300">
                     等待中 · {spec.blockedReason || "还在等前置条件，先不用管"}
@@ -1171,6 +1213,7 @@ function FocusTaskList({
                   <p className="mt-1 text-xs leading-relaxed text-stone-500 dark:text-slate-400">{spec.instruction}</p>
                 )}
                 {renderBadges(task)}
+                {renderPendingPhoto(task)}
                 {waiting && (
                   <p className="mt-2 rounded-xl bg-amber-50/80 px-2.5 py-1.5 text-xs font-semibold text-amber-700 dark:bg-amber-400/10 dark:text-amber-300">
                     等待中 · {spec.blockedReason || "还在等前置条件，先不用管"}
@@ -1286,6 +1329,15 @@ function FocusTaskList({
             </ul>
           )}
         </div>
+      )}
+      {photoPreview && (
+        <Modal title="凭证截图" onClose={() => setPhotoPreview(null)}>
+          <img
+            src={rest.focusTaskPhotoUrl(photoPreview.id)}
+            alt="凭证截图"
+            className="max-h-[60dvh] w-full rounded-2xl object-contain"
+          />
+        </Modal>
       )}
     </section>
   );

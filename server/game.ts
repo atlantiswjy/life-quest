@@ -76,7 +76,7 @@ export const AUTO_REST_DAYS_PER_MONTH = 2;
 export const RECOVERY_IDLE_DAYS = 3;
 export const REFLECTION_PENDING_DAYS = 30;
 export const SYNC_STALE_HOURS = 12;
-const MAX_PHOTO_BYTES = 5 * 1024 * 1024;
+const MAX_PHOTO_BYTES = 6 * 1024 * 1024;
 const MONTHLY_BASE_BUDGET_CAP_SETTING = 'monthly_base_budget_cap';
 const OVERFLOW_CREDIT_SETTING = 'overflow_credit';
 const REDEMPTION_FREEZE_SETTING = 'redemption_freeze_until';
@@ -140,6 +140,9 @@ interface MilestoneRow {
   submitted_at: string | null;
   submission_note: string;
   evidence_url: string;
+  evidence_photo_path: string | null;
+  evidence_photo_sha256: string | null;
+  evidence_photo_mime: string | null;
   review_note: string;
   spec_json: string;
   sort_order: number;
@@ -247,6 +250,9 @@ interface FocusTaskRow {
   submitted_at: string | null;
   submission_note: string;
   evidence_url: string;
+  evidence_photo_path: string | null;
+  evidence_photo_sha256: string | null;
+  evidence_photo_mime: string | null;
   review_note: string;
   completed_at: string | null;
   updated_at: string;
@@ -368,6 +374,19 @@ function assertHttpUrl(value: string | null | undefined, label: string): string 
     throw new HttpError(400, 'INVALID_URL', `${label}必须是 http:// 或 https:// 链接`);
   }
   return trimmed;
+}
+
+function assertSafeEvidenceUrl(value: string | null | undefined): string {
+  const trimmed = (value ?? '').trim();
+  if (!trimmed) return '';
+  if (trimmed.length > 2048) {
+    throw new HttpError(400, 'INVALID_URL', '证明材料链接过长');
+  }
+  const safeUrl = sanitizeSafePublicHttpUrl(trimmed);
+  if (!safeUrl) {
+    throw new HttpError(400, 'INVALID_URL', '证明材料链接必须是有效的公网 http(s) 链接');
+  }
+  return safeUrl;
 }
 
 export type MutationActor = 'player' | 'referee';
@@ -508,6 +527,7 @@ function mapBucket(row: BucketRow): Bucket {
 }
 
 function mapMilestone(row: MilestoneRow): Milestone {
+  const hasEvidencePhoto = Boolean(row.evidence_photo_sha256);
   return {
     id: row.id,
     goalId: row.goal_id,
@@ -522,7 +542,11 @@ function mapMilestone(row: MilestoneRow): Milestone {
     reviewStatus: (row.review_status || 'idle') as ReviewStatus,
     submittedAt: row.submitted_at ?? null,
     submissionNote: row.submission_note ?? '',
-    evidenceUrl: row.evidence_url ?? '',
+    evidenceUrl: sanitizeSafePublicHttpUrl(row.evidence_url ?? ''),
+    hasEvidencePhoto,
+    evidencePhotoUrl: hasEvidencePhoto
+      ? `/api/milestones/${encodeURIComponent(row.id)}/photo`
+      : null,
     reviewNote: row.review_note ?? '',
     sortOrder: row.sort_order,
     spec: sanitizeTaskSpec(parseTaskSpecJson(row.spec_json)),
@@ -635,6 +659,7 @@ function mapLedger(row: LedgerRow): LedgerEntry {
 }
 
 function mapFocusTask(row: FocusTaskRow): FocusTask {
+  const hasEvidencePhoto = Boolean(row.evidence_photo_sha256);
   return {
     id: row.id,
     externalId: row.external_id,
@@ -661,7 +686,11 @@ function mapFocusTask(row: FocusTaskRow): FocusTask {
     dismissReason: row.dismiss_reason ?? '',
     submittedAt: row.submitted_at,
     submissionNote: row.submission_note,
-    evidenceUrl: row.evidence_url,
+    evidenceUrl: sanitizeSafePublicHttpUrl(row.evidence_url ?? ''),
+    hasEvidencePhoto,
+    evidencePhotoUrl: hasEvidencePhoto
+      ? `/api/focus-tasks/${encodeURIComponent(row.id)}/photo`
+      : null,
     reviewNote: row.review_note,
     completedAt: row.completed_at,
     updatedAt: row.updated_at,
@@ -1188,7 +1217,7 @@ function isValidWebpStructure(buffer: Buffer): boolean {
   return false;
 }
 
-function validatePhotoBase64(raw: string): ValidatedPhoto {
+function parseAndValidatePhotoBase64(raw: string): ValidatedPhoto {
   let payload = raw.trim();
   const dataUrlMatch = /^data:image\/[a-zA-Z0-9.+-]+;base64,/i.exec(payload);
   if (dataUrlMatch) payload = payload.slice(dataUrlMatch[0].length);
@@ -1200,7 +1229,7 @@ function validatePhotoBase64(raw: string): ValidatedPhoto {
   const buffer = Buffer.from(payload, 'base64');
   if (buffer.length === 0) throw new HttpError(400, 'INVALID_PHOTO', '图片数据为空');
   if (buffer.length > MAX_PHOTO_BYTES) {
-    throw new HttpError(400, 'PHOTO_TOO_LARGE', '图片不能超过 5MB');
+    throw new HttpError(400, 'PHOTO_TOO_LARGE', '图片不能超过 6MB');
   }
 
   let ext: string;
@@ -1240,6 +1269,48 @@ function persistPhoto(db: Db, photo: ValidatedPhoto): string | null {
   return filePath;
 }
 
+function persistEvidencePhoto(db: Db, photo: ValidatedPhoto, evidenceType: string): string | null {
+  const uploadsDir = deriveUploadsDir(db);
+  if (!uploadsDir) {
+    memoryPhotoStore.set(photo.sha256, { buffer: photo.buffer, mime: photo.mime });
+    return null;
+  }
+  fs.mkdirSync(uploadsDir, { recursive: true });
+  const fileName = `evidence-${evidenceType}-${randomUUID()}.${photo.ext}`;
+  const filePath = path.join(uploadsDir, fileName);
+  fs.writeFileSync(filePath, photo.buffer);
+  return filePath;
+}
+
+function readStoredPhoto(
+  db: Db,
+  photoPath: string | null,
+  photoSha256: string | null,
+  photoMime: string | null,
+): WeightPhotoResult | null {
+  if (!photoSha256) return null;
+  if (photoPath) {
+    const uploadsDir = deriveUploadsDir(db);
+    if (!uploadsDir) return null;
+    try {
+      const resolvedUploadsDir = fs.realpathSync(uploadsDir);
+      const resolvedPhotoPath = fs.realpathSync(path.resolve(photoPath));
+      const relativePath = path.relative(resolvedUploadsDir, resolvedPhotoPath);
+      if (!relativePath || relativePath.startsWith('..') || path.isAbsolute(relativePath)) return null;
+      if (!fs.statSync(resolvedPhotoPath).isFile()) return null;
+      return {
+        buffer: fs.readFileSync(resolvedPhotoPath),
+        mime: photoMime ?? 'application/octet-stream',
+      };
+    } catch {
+      // Fall back to the in-memory store if the file is unavailable.
+    }
+  }
+  const cached = memoryPhotoStore.get(photoSha256);
+  if (!cached) return null;
+  return { buffer: cached.buffer, mime: photoMime ?? cached.mime };
+}
+
 export interface WeightPhotoResult {
   buffer: Buffer;
   mime: string;
@@ -1247,20 +1318,90 @@ export interface WeightPhotoResult {
 
 export function getWeightPhoto(db: Db, weightLogId: string): WeightPhotoResult | null {
   const row = db.prepare('SELECT * FROM weight_logs WHERE id = ?').get(weightLogId) as WeightLogRow | undefined;
-  if (!row || !row.photo_sha256) return null;
-  if (row.photo_path) {
-    try {
-      return {
-        buffer: fs.readFileSync(row.photo_path),
-        mime: row.photo_mime ?? 'application/octet-stream',
-      };
-    } catch {
-      // Fall back to the in-memory store if the file is unavailable.
+  if (!row) return null;
+  return readStoredPhoto(db, row.photo_path, row.photo_sha256, row.photo_mime);
+}
+
+export function getEvidencePhoto(
+  db: Db,
+  targetType: 'focus_task' | 'milestone',
+  targetId: string,
+): WeightPhotoResult | null {
+  if (targetType === 'focus_task') {
+    const row = db.prepare('SELECT * FROM focus_tasks WHERE id = ?').get(targetId) as FocusTaskRow | undefined;
+    if (!row) return null;
+    return readStoredPhoto(db, row.evidence_photo_path, row.evidence_photo_sha256, row.evidence_photo_mime);
+  }
+  const row = db.prepare('SELECT * FROM milestones WHERE id = ?').get(targetId) as MilestoneRow | undefined;
+  if (!row) return null;
+  return readStoredPhoto(db, row.evidence_photo_path, row.evidence_photo_sha256, row.evidence_photo_mime);
+}
+
+function unlinkUploadFileSafely(db: Db, filePath: string | null | undefined): void {
+  if (!filePath) return;
+  const uploadsDir = deriveUploadsDir(db);
+  if (!uploadsDir) return;
+  try {
+    const resolvedUploadsDir = fs.realpathSync(uploadsDir);
+    const resolvedFilePath = fs.realpathSync(path.resolve(filePath));
+    const relativePath = path.relative(resolvedUploadsDir, resolvedFilePath);
+    if (!relativePath || relativePath.startsWith('..') || path.isAbsolute(relativePath)) return;
+    fs.unlinkSync(resolvedFilePath);
+  } catch {
+    // Ignore missing or already-removed files.
+  }
+}
+
+function isPhotoPathStillReferenced(db: Db, filePath: string): boolean {
+  return Boolean(
+    db.prepare('SELECT id FROM focus_tasks WHERE evidence_photo_path = ? LIMIT 1').get(filePath) ||
+      db.prepare('SELECT id FROM milestones WHERE evidence_photo_path = ? LIMIT 1').get(filePath) ||
+      db.prepare('SELECT id FROM weight_logs WHERE photo_path = ? LIMIT 1').get(filePath),
+  );
+}
+
+function assertPhotoHashUnused(
+  db: Db,
+  sha256: string,
+  options: {
+    excludeFocusTaskId?: string | null;
+    excludeMilestoneId?: string | null;
+    excludeWeightLogId?: string | null;
+    errorMessage?: string;
+  } = {},
+): void {
+  const focusTaskId = options.excludeFocusTaskId ?? null;
+  const milestoneId = options.excludeMilestoneId ?? null;
+  const weightLogId = options.excludeWeightLogId ?? null;
+  const duplicate =
+    db
+      .prepare('SELECT id FROM focus_tasks WHERE evidence_photo_sha256 = ? AND (? IS NULL OR id != ?)')
+      .get(sha256, focusTaskId, focusTaskId) ||
+    db
+      .prepare('SELECT id FROM milestones WHERE evidence_photo_sha256 = ? AND (? IS NULL OR id != ?)')
+      .get(sha256, milestoneId, milestoneId) ||
+    db
+      .prepare('SELECT id FROM weight_logs WHERE photo_sha256 = ? AND (? IS NULL OR id != ?)')
+      .get(sha256, weightLogId, weightLogId);
+  if (duplicate) {
+    throw new HttpError(
+      409,
+      'DUPLICATE_PHOTO',
+      options.errorMessage ?? '这张图片已在其他记录中使用过，请提交本次新的真实照片或截图',
+    );
+  }
+}
+
+function nextDistinctTimestamp(now: Date, ...previousIsos: Array<string | null | undefined>): string {
+  let targetMs = now.getTime();
+  for (const prev of previousIsos) {
+    if (!prev) continue;
+    const prevMs = Date.parse(prev);
+    if (Number.isFinite(prevMs) && prevMs >= targetMs) {
+      targetMs = prevMs + 1;
     }
   }
-  const cached = memoryPhotoStore.get(row.photo_sha256);
-  if (!cached) return null;
-  return { buffer: cached.buffer, mime: row.photo_mime ?? cached.mime };
+  return new Date(targetMs).toISOString();
 }
 
 function syncGoalCurrentWeight(db: Db, goalId: string): void {
@@ -2611,81 +2752,96 @@ export function logWeight(
   if (verifierEnabled && !hasPhotoInput) {
     throw new HttpError(400, 'PHOTO_REQUIRED', '独立验证模式下称重必须上传体重秤照片');
   }
-  const photo = hasPhotoInput ? validatePhotoBase64(photoBase64 as string) : null;
+  const photo = hasPhotoInput ? parseAndValidatePhotoBase64(photoBase64 as string) : null;
 
-  return db.transaction(() => {
-    const goal = requireGoalRow(db, goalId);
-    if (goal.category !== 'weight') {
-      throw new HttpError(400, 'INVALID_GOAL_CATEGORY', '只有减重目标可以记录体重');
-    }
-
-    const createdAt = now.toISOString();
-    const existing = db
-      .prepare('SELECT * FROM weight_logs WHERE goal_id = ? AND log_date = ?')
-      .get(goalId, logDate) as WeightLogRow | undefined;
-    if (existing && verifierEnabled && existing.verification_status === 'verified') {
-      throw new HttpError(409, 'WEIGHT_LOG_VERIFIED', '当日体重已核验通过，不能覆盖修改');
-    }
-    if (photo) {
-      const duplicate = db
-        .prepare('SELECT id FROM weight_logs WHERE photo_sha256 = ?')
-        .get(photo.sha256) as { id: string } | undefined;
-      if (duplicate) {
-        throw new HttpError(409, 'DUPLICATE_PHOTO', '该体重秤照片已被使用过，请重新拍摄');
+  let supersededPhotoPath: string | null = null;
+  let createdPhotoPath: string | null = null;
+  let result: { weightLog: WeightLog; unlockedMilestones: Milestone[]; bootstrap: BootstrapResponse };
+  try {
+    result = db.transaction(() => {
+      const goal = requireGoalRow(db, goalId);
+      if (goal.category !== 'weight') {
+        throw new HttpError(400, 'INVALID_GOAL_CATEGORY', '只有减重目标可以记录体重');
       }
+
+      const existing = db
+        .prepare('SELECT * FROM weight_logs WHERE goal_id = ? AND log_date = ?')
+        .get(goalId, logDate) as WeightLogRow | undefined;
+      if (existing && verifierEnabled && existing.verification_status === 'verified') {
+        throw new HttpError(409, 'WEIGHT_LOG_VERIFIED', '当日体重已核验通过，不能覆盖修改');
+      }
+      if (photo) {
+        assertPhotoHashUnused(db, photo.sha256, {
+          errorMessage: '该照片已在其他记录中使用过，请重新拍摄',
+        });
+      }
+      const createdAt = nextDistinctTimestamp(now, existing?.created_at);
+      const photoPath = photo ? persistPhoto(db, photo) : null;
+      createdPhotoPath = photoPath;
+      if (existing?.photo_path && existing.photo_path !== photoPath) {
+        supersededPhotoPath = existing.photo_path;
+      }
+      const verificationStatus = verifierEnabled ? 'pending' : 'verified';
+      const verifiedAt = verifierEnabled ? null : createdAt;
+
+      if (existing) {
+        db.prepare(
+          'UPDATE weight_logs SET weight_kg = ?, note = ?, created_at = ?, photo_path = ?, photo_sha256 = ?, photo_mime = ?, verification_status = ?, review_note = ?, verified_at = ? WHERE id = ?',
+        ).run(
+          roundedWeight,
+          noteText,
+          createdAt,
+          photoPath,
+          photo?.sha256 ?? null,
+          photo?.mime ?? null,
+          verificationStatus,
+          '',
+          verifiedAt,
+          existing.id,
+        );
+      } else {
+        db.prepare(
+          'INSERT INTO weight_logs (id, goal_id, log_date, weight_kg, note, created_at, photo_path, photo_sha256, photo_mime, verification_status, review_note, verified_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        ).run(
+          randomUUID(),
+          goalId,
+          logDate,
+          roundedWeight,
+          noteText,
+          createdAt,
+          photoPath,
+          photo?.sha256 ?? null,
+          photo?.mime ?? null,
+          verificationStatus,
+          '',
+          verifiedAt,
+        );
+      }
+
+      const saved = db
+        .prepare('SELECT * FROM weight_logs WHERE goal_id = ? AND log_date = ?')
+        .get(goalId, logDate) as WeightLogRow;
+      syncGoalCurrentWeight(db, goalId);
+      const unlockedMilestones = verifierEnabled
+        ? []
+        : unlockWeightMilestones(db, goalId, goal.stabilize_days_required, now);
+
+      return {
+        weightLog: mapWeightLog(saved),
+        unlockedMilestones,
+        bootstrap: buildBootstrap(db, authRequired, now, verifierEnabled),
+      };
+    })();
+  } catch (error) {
+    if (createdPhotoPath && !isPhotoPathStillReferenced(db, createdPhotoPath)) {
+      unlinkUploadFileSafely(db, createdPhotoPath);
     }
-    const photoPath = photo ? persistPhoto(db, photo) : null;
-    const verificationStatus = verifierEnabled ? 'pending' : 'verified';
-    const verifiedAt = verifierEnabled ? null : createdAt;
-
-    if (existing) {
-      db.prepare(
-        'UPDATE weight_logs SET weight_kg = ?, note = ?, created_at = ?, photo_path = ?, photo_sha256 = ?, photo_mime = ?, verification_status = ?, review_note = ?, verified_at = ? WHERE id = ?',
-      ).run(
-        roundedWeight,
-        noteText,
-        createdAt,
-        photoPath,
-        photo?.sha256 ?? null,
-        photo?.mime ?? null,
-        verificationStatus,
-        '',
-        verifiedAt,
-        existing.id,
-      );
-    } else {
-      db.prepare(
-        'INSERT INTO weight_logs (id, goal_id, log_date, weight_kg, note, created_at, photo_path, photo_sha256, photo_mime, verification_status, review_note, verified_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-      ).run(
-        randomUUID(),
-        goalId,
-        logDate,
-        roundedWeight,
-        noteText,
-        createdAt,
-        photoPath,
-        photo?.sha256 ?? null,
-        photo?.mime ?? null,
-        verificationStatus,
-        '',
-        verifiedAt,
-      );
-    }
-
-    const saved = db
-      .prepare('SELECT * FROM weight_logs WHERE goal_id = ? AND log_date = ?')
-      .get(goalId, logDate) as WeightLogRow;
-    syncGoalCurrentWeight(db, goalId);
-    const unlockedMilestones = verifierEnabled
-      ? []
-      : unlockWeightMilestones(db, goalId, goal.stabilize_days_required, now);
-
-    return {
-      weightLog: mapWeightLog(saved),
-      unlockedMilestones,
-      bootstrap: buildBootstrap(db, authRequired, now, verifierEnabled),
-    };
-  })();
+    throw error;
+  }
+  if (supersededPhotoPath && !isPhotoPathStillReferenced(db, supersededPhotoPath)) {
+    unlinkUploadFileSafely(db, supersededPhotoPath);
+  }
+  return result;
 }
 
 export function completeMilestone(
@@ -3451,6 +3607,7 @@ function assertOptionalVerifiedBy(value: string | null | undefined): string {
 export interface MilestoneSubmitInput {
   note?: string;
   evidenceUrl?: string;
+  photoBase64?: string;
 }
 
 export function submitMilestone(
@@ -3463,29 +3620,66 @@ export function submitMilestone(
 ): { milestone: Milestone; bootstrap: BootstrapResponse } {
   const now = toDate(nowInput);
   const submissionNote = assertNote(input.note, 2000);
-  const evidenceUrl = assertHttpUrl(input.evidenceUrl, '证明材料链接');
-  return db.transaction(() => {
-    const milestone = requireMilestoneRow(db, milestoneId);
-    const goal = requireGoalRow(db, milestone.goal_id);
-    if (goal.category === 'weight') {
-      throw new HttpError(400, 'WEIGHT_MILESTONE_LOCKED', '减重里程碑只能通过连续称重稳定达标自动解锁');
+  const evidenceUrl = assertSafeEvidenceUrl(input.evidenceUrl);
+  const hasPhotoInput = typeof input.photoBase64 === 'string' && input.photoBase64.trim().length > 0;
+  const photo = hasPhotoInput ? parseAndValidatePhotoBase64(input.photoBase64 as string) : null;
+  let supersededPhotoPath: string | null = null;
+  let createdPhotoPath: string | null = null;
+  let result: { milestone: Milestone; bootstrap: BootstrapResponse };
+  try {
+    result = db.transaction(() => {
+      const milestone = requireMilestoneRow(db, milestoneId);
+      const goal = requireGoalRow(db, milestone.goal_id);
+      if (goal.category === 'weight') {
+        throw new HttpError(400, 'WEIGHT_MILESTONE_LOCKED', '减重里程碑只能通过连续称重稳定达标自动解锁');
+      }
+      if (milestone.completed) {
+        throw new HttpError(409, 'MILESTONE_ALREADY_COMPLETED', '该里程碑已完成');
+      }
+      if (photo) {
+        assertPhotoHashUnused(db, photo.sha256, {
+          excludeMilestoneId: milestoneId,
+          errorMessage: '这张截图已在其他记录中使用过，请提交本次新的凭证截图',
+        });
+      }
+      const photoPath = photo ? persistEvidencePhoto(db, photo, 'milestone') : null;
+      createdPhotoPath = photoPath;
+      if (photo && milestone.evidence_photo_path && milestone.evidence_photo_path !== photoPath) {
+        supersededPhotoPath = milestone.evidence_photo_path;
+      }
+      const submittedAt = nextDistinctTimestamp(now, milestone.submitted_at);
+      db.prepare(
+        "UPDATE milestones SET review_status = 'pending_review', submitted_at = ?, submission_note = ?, evidence_url = ?, evidence_photo_path = ?, evidence_photo_sha256 = ?, evidence_photo_mime = ?, review_note = '' WHERE id = ?",
+      ).run(
+        submittedAt,
+        submissionNote,
+        evidenceUrl,
+        photo ? photoPath : milestone.evidence_photo_path,
+        photo ? photo.sha256 : milestone.evidence_photo_sha256,
+        photo ? photo.mime : milestone.evidence_photo_mime,
+        milestoneId,
+      );
+      return {
+        milestone: mapMilestone(requireMilestoneRow(db, milestoneId)),
+        bootstrap: buildBootstrap(db, authRequired, now, verifierEnabled),
+      };
+    })();
+  } catch (error) {
+    if (createdPhotoPath && !isPhotoPathStillReferenced(db, createdPhotoPath)) {
+      unlinkUploadFileSafely(db, createdPhotoPath);
     }
-    if (milestone.completed) {
-      throw new HttpError(409, 'MILESTONE_ALREADY_COMPLETED', '该里程碑已完成');
-    }
-    db.prepare(
-      "UPDATE milestones SET review_status = 'pending_review', submitted_at = ?, submission_note = ?, evidence_url = ?, review_note = '' WHERE id = ?",
-    ).run(now.toISOString(), submissionNote, evidenceUrl, milestoneId);
-    return {
-      milestone: mapMilestone(requireMilestoneRow(db, milestoneId)),
-      bootstrap: buildBootstrap(db, authRequired, now, verifierEnabled),
-    };
-  })();
+    throw error;
+  }
+  if (supersededPhotoPath && !isPhotoPathStillReferenced(db, supersededPhotoPath)) {
+    unlinkUploadFileSafely(db, supersededPhotoPath);
+  }
+  return result;
 }
 
 export interface FocusTaskSubmitInput {
   note?: string;
   evidenceUrl?: string;
+  photoBase64?: string;
 }
 
 export function submitFocusTask(
@@ -3498,24 +3692,63 @@ export function submitFocusTask(
 ): { focusTask: FocusTask; bootstrap: BootstrapResponse } {
   const now = toDate(nowInput);
   const submissionNote = assertNote(input.note, 2000);
-  const evidenceUrl = assertHttpUrl(input.evidenceUrl, '证明材料链接');
-  return db.transaction(() => {
-    const task = requireFocusTaskRow(db, focusTaskId);
-    if (task.status === 'completed') {
-      throw new HttpError(409, 'FOCUS_TASK_COMPLETED', '该重点任务已完成');
+  const evidenceUrl = assertSafeEvidenceUrl(input.evidenceUrl);
+  const hasPhotoInput = typeof input.photoBase64 === 'string' && input.photoBase64.trim().length > 0;
+  const photo = hasPhotoInput ? parseAndValidatePhotoBase64(input.photoBase64 as string) : null;
+  let supersededPhotoPath: string | null = null;
+  let createdPhotoPath: string | null = null;
+  let result: { focusTask: FocusTask; bootstrap: BootstrapResponse };
+  try {
+    result = db.transaction(() => {
+      const task = requireFocusTaskRow(db, focusTaskId);
+      if (task.status === 'completed') {
+        throw new HttpError(409, 'FOCUS_TASK_COMPLETED', '该重点任务已完成');
+      }
+      if (task.status !== 'active') {
+        throw new HttpError(409, 'FOCUS_TASK_NOT_ACTIVE', '只有进行中的重点任务可以提交验收');
+      }
+      if (photo) {
+        assertPhotoHashUnused(db, photo.sha256, {
+          excludeFocusTaskId: focusTaskId,
+          errorMessage: '这张截图已在其他记录中使用过，请提交本次新的凭证截图',
+        });
+      }
+      const photoPath = photo ? persistEvidencePhoto(db, photo, 'focus-task') : null;
+      createdPhotoPath = photoPath;
+      if (photo && task.evidence_photo_path && task.evidence_photo_path !== photoPath) {
+        supersededPhotoPath = task.evidence_photo_path;
+      }
+      const updatedAt =
+        task.submitted_at || Date.parse(task.updated_at) > now.getTime()
+          ? nextDistinctTimestamp(now, task.submitted_at, task.updated_at)
+          : now.toISOString();
+      db.prepare(
+        "UPDATE focus_tasks SET status = 'pending_review', submitted_at = ?, submission_note = ?, evidence_url = ?, evidence_photo_path = ?, evidence_photo_sha256 = ?, evidence_photo_mime = ?, review_note = '', updated_at = ? WHERE id = ?",
+      ).run(
+        updatedAt,
+        submissionNote,
+        evidenceUrl,
+        photo ? photoPath : task.evidence_photo_path,
+        photo ? photo.sha256 : task.evidence_photo_sha256,
+        photo ? photo.mime : task.evidence_photo_mime,
+        updatedAt,
+        focusTaskId,
+      );
+      return {
+        focusTask: mapFocusTask(requireFocusTaskRow(db, focusTaskId)),
+        bootstrap: buildBootstrap(db, authRequired, now, verifierEnabled),
+      };
+    })();
+  } catch (error) {
+    if (createdPhotoPath && !isPhotoPathStillReferenced(db, createdPhotoPath)) {
+      unlinkUploadFileSafely(db, createdPhotoPath);
     }
-    if (task.status !== 'active') {
-      throw new HttpError(409, 'FOCUS_TASK_NOT_ACTIVE', '只有进行中的重点任务可以提交验收');
-    }
-    const updatedAt = now.toISOString();
-    db.prepare(
-      "UPDATE focus_tasks SET status = 'pending_review', submitted_at = ?, submission_note = ?, evidence_url = ?, review_note = '', updated_at = ? WHERE id = ?",
-    ).run(updatedAt, submissionNote, evidenceUrl, updatedAt, focusTaskId);
-    return {
-      focusTask: mapFocusTask(requireFocusTaskRow(db, focusTaskId)),
-      bootstrap: buildBootstrap(db, authRequired, now, verifierEnabled),
-    };
-  })();
+    throw error;
+  }
+  if (supersededPhotoPath && !isPhotoPathStillReferenced(db, supersededPhotoPath)) {
+    unlinkUploadFileSafely(db, supersededPhotoPath);
+  }
+  return result;
 }
 
 export interface FocusTaskDismissInput {
@@ -3608,13 +3841,14 @@ export function withdrawFocusTask(
     if (task.status !== 'pending_review') {
       throw new HttpError(409, 'FOCUS_TASK_NOT_PENDING', '只有待验收的重点任务可以撤回');
     }
+    const updatedAt = nextDistinctTimestamp(now, task.submitted_at, task.updated_at);
     db.prepare(
       `UPDATE focus_tasks
        SET status = 'active',
            submitted_at = NULL,
            updated_at = ?
        WHERE id = ?`,
-    ).run(now.toISOString(), focusTaskId);
+    ).run(updatedAt, focusTaskId);
     return {
       focusTask: mapFocusTask(requireFocusTaskRow(db, focusTaskId)),
       bootstrap: buildBootstrap(db, authRequired, now, verifierEnabled),
@@ -3838,6 +4072,7 @@ export interface MilestoneApproveInput {
   evidenceHash?: string;
   splitRelease?: boolean;
   verifiedBy?: string;
+  expectedSubmittedAt?: string;
 }
 
 export function approveMilestone(
@@ -3853,6 +4088,7 @@ export function approveMilestone(
   const evidenceSummary = assertRequiredText(input.evidenceSummary, '证据摘要', 2000);
   const evidenceHash = assertOptionalHash(input.evidenceHash);
   const verifiedBy = assertOptionalVerifiedBy(input.verifiedBy);
+  const expectedSubmittedAt = (input.expectedSubmittedAt ?? '').trim();
 
   return db.transaction(() => {
     const milestone = requireMilestoneRow(db, milestoneId);
@@ -3862,6 +4098,12 @@ export function approveMilestone(
     }
     if (milestone.completed) {
       throw new HttpError(409, 'MILESTONE_ALREADY_COMPLETED', '该里程碑已完成');
+    }
+    if (milestone.review_status !== 'pending_review') {
+      throw new HttpError(409, 'MILESTONE_NOT_PENDING', '只有待核验状态的里程碑可以验收通过');
+    }
+    if (expectedSubmittedAt && milestone.submitted_at !== expectedSubmittedAt) {
+      throw new HttpError(409, 'STALE_SUBMISSION', '该里程碑提交已更新，请基于最新提交重新核验');
     }
 
     const nowIso = now.toISOString();
@@ -3926,6 +4168,7 @@ export function approveMilestone(
 export interface MilestoneRejectInput {
   reason: string;
   verifiedBy?: string;
+  expectedSubmittedAt?: string;
 }
 
 export function rejectMilestone(
@@ -3939,10 +4182,17 @@ export function rejectMilestone(
   const now = toDate(nowInput);
   const reason = assertRequiredText(input.reason, '驳回原因', 2000);
   const verifiedBy = assertOptionalVerifiedBy(input.verifiedBy);
+  const expectedSubmittedAt = (input.expectedSubmittedAt ?? '').trim();
   return db.transaction(() => {
     const milestone = requireMilestoneRow(db, milestoneId);
     if (milestone.completed) {
       throw new HttpError(409, 'MILESTONE_ALREADY_COMPLETED', '已完成的里程碑不能驳回');
+    }
+    if (milestone.review_status !== 'pending_review') {
+      throw new HttpError(409, 'MILESTONE_NOT_PENDING', '只有待核验状态的里程碑可以驳回');
+    }
+    if (expectedSubmittedAt && milestone.submitted_at !== expectedSubmittedAt) {
+      throw new HttpError(409, 'STALE_SUBMISSION', '该里程碑提交已更新，请基于最新提交重新核验');
     }
     db.prepare("UPDATE milestones SET review_status = 'rejected', review_note = ? WHERE id = ?").run(
       reason,
@@ -3970,6 +4220,7 @@ export interface WeightLogApproveInput {
   verifiedWeightKg?: number;
   verifiedBy?: string;
   note?: string;
+  expectedCreatedAt?: string;
 }
 
 export function approveWeightLog(
@@ -3983,8 +4234,15 @@ export function approveWeightLog(
   const now = toDate(nowInput);
   const note = assertNote(input.note, 2000);
   const verifiedBy = assertOptionalVerifiedBy(input.verifiedBy);
+  const expectedCreatedAt = (input.expectedCreatedAt ?? '').trim();
   return db.transaction(() => {
     const row = requireWeightLogRow(db, weightLogId);
+    if (row.verification_status !== 'pending') {
+      throw new HttpError(409, 'WEIGHT_LOG_NOT_PENDING', '只有待核验状态的称重记录可以核验通过');
+    }
+    if (expectedCreatedAt && row.created_at !== expectedCreatedAt) {
+      throw new HttpError(409, 'STALE_SUBMISSION', '该称重记录已更新，请基于最新记录重新核验');
+    }
     const goal = requireGoalRow(db, row.goal_id);
     const candidateWeight = input.verifiedWeightKg ?? row.weight_kg;
     if (!Number.isFinite(candidateWeight) || candidateWeight < 25 || candidateWeight > 300) {
@@ -4020,6 +4278,7 @@ export function approveWeightLog(
 export interface WeightLogRejectInput {
   reason: string;
   verifiedBy?: string;
+  expectedCreatedAt?: string;
 }
 
 export function rejectWeightLog(
@@ -4033,8 +4292,15 @@ export function rejectWeightLog(
   const now = toDate(nowInput);
   const reason = assertRequiredText(input.reason, '驳回原因', 2000);
   const verifiedBy = assertOptionalVerifiedBy(input.verifiedBy);
+  const expectedCreatedAt = (input.expectedCreatedAt ?? '').trim();
   return db.transaction(() => {
     const row = requireWeightLogRow(db, weightLogId);
+    if (row.verification_status !== 'pending') {
+      throw new HttpError(409, 'WEIGHT_LOG_NOT_PENDING', '只有待核验状态的称重记录可以驳回');
+    }
+    if (expectedCreatedAt && row.created_at !== expectedCreatedAt) {
+      throw new HttpError(409, 'STALE_SUBMISSION', '该称重记录已更新，请基于最新记录重新核验');
+    }
     db.prepare(
       "UPDATE weight_logs SET verification_status = 'rejected', review_note = ?, verified_at = NULL WHERE id = ?",
     ).run(reason, weightLogId);
@@ -4064,6 +4330,7 @@ export interface FocusTaskApproveInput {
   includeStarterBonus?: boolean;
   splitRelease?: boolean;
   verifiedBy?: string;
+  expectedSubmittedAt?: string;
 }
 
 export function approveFocusTask(
@@ -4079,6 +4346,7 @@ export function approveFocusTask(
   const evidenceSummary = assertRequiredText(input.evidenceSummary, '证据摘要', 2000);
   const evidenceHash = assertOptionalHash(input.evidenceHash);
   const verifiedBy = assertOptionalVerifiedBy(input.verifiedBy);
+  const expectedSubmittedAt = (input.expectedSubmittedAt ?? '').trim();
 
   return db.transaction(() => {
     const task = requireFocusTaskRow(db, focusTaskId);
@@ -4087,6 +4355,9 @@ export function approveFocusTask(
     }
     if (task.status !== 'pending_review') {
       throw new HttpError(409, 'FOCUS_TASK_NOT_PENDING', '只有待核验状态的重点任务可以验收通过');
+    }
+    if (expectedSubmittedAt && task.submitted_at !== expectedSubmittedAt) {
+      throw new HttpError(409, 'STALE_SUBMISSION', '该重点任务提交已更新，请基于最新提交重新核验');
     }
 
     const nowIso = now.toISOString();
@@ -4151,6 +4422,7 @@ export function approveFocusTask(
 export interface FocusTaskRejectInput {
   reason: string;
   verifiedBy?: string;
+  expectedSubmittedAt?: string;
 }
 
 export function rejectFocusTask(
@@ -4164,6 +4436,7 @@ export function rejectFocusTask(
   const now = toDate(nowInput);
   const reason = assertRequiredText(input.reason, '驳回原因', 2000);
   const verifiedBy = assertOptionalVerifiedBy(input.verifiedBy);
+  const expectedSubmittedAt = (input.expectedSubmittedAt ?? '').trim();
   return db.transaction(() => {
     const task = requireFocusTaskRow(db, focusTaskId);
     if (task.status === 'completed') {
@@ -4171,6 +4444,9 @@ export function rejectFocusTask(
     }
     if (task.status !== 'pending_review') {
       throw new HttpError(409, 'FOCUS_TASK_NOT_PENDING', '只有待核验状态的重点任务可以驳回');
+    }
+    if (expectedSubmittedAt && task.submitted_at !== expectedSubmittedAt) {
+      throw new HttpError(409, 'STALE_SUBMISSION', '该重点任务提交已更新，请基于最新提交重新核验');
     }
     const nowIso = now.toISOString();
     db.prepare("UPDATE focus_tasks SET status = 'active', review_note = ?, updated_at = ? WHERE id = ?").run(

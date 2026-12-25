@@ -66,6 +66,9 @@ CREATE TABLE IF NOT EXISTS milestones (
   submitted_at TEXT,
   submission_note TEXT NOT NULL DEFAULT '',
   evidence_url TEXT NOT NULL DEFAULT '',
+  evidence_photo_path TEXT,
+  evidence_photo_sha256 TEXT,
+  evidence_photo_mime TEXT,
   review_note TEXT NOT NULL DEFAULT '',
   spec_json TEXT NOT NULL DEFAULT '{}',
   sort_order INTEGER NOT NULL DEFAULT 0
@@ -180,6 +183,9 @@ CREATE TABLE IF NOT EXISTS focus_tasks (
   submitted_at TEXT,
   submission_note TEXT NOT NULL DEFAULT '',
   evidence_url TEXT NOT NULL DEFAULT '',
+  evidence_photo_path TEXT,
+  evidence_photo_sha256 TEXT,
+  evidence_photo_mime TEXT,
   review_note TEXT NOT NULL DEFAULT '',
   completed_at TEXT,
   updated_at TEXT NOT NULL
@@ -431,6 +437,9 @@ export function migrate(db: Db): void {
   ensureColumn(db, 'milestones', 'submitted_at', 'submitted_at TEXT');
   ensureColumn(db, 'milestones', 'submission_note', "submission_note TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'milestones', 'evidence_url', "evidence_url TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, 'milestones', 'evidence_photo_path', 'evidence_photo_path TEXT');
+  ensureColumn(db, 'milestones', 'evidence_photo_sha256', 'evidence_photo_sha256 TEXT');
+  ensureColumn(db, 'milestones', 'evidence_photo_mime', 'evidence_photo_mime TEXT');
   ensureColumn(db, 'milestones', 'review_note', "review_note TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'milestones', 'spec_json', "spec_json TEXT NOT NULL DEFAULT '{}'");
   ensureColumn(db, 'weight_logs', 'photo_path', 'photo_path TEXT');
@@ -458,6 +467,9 @@ export function migrate(db: Db): void {
   ensureColumn(db, 'focus_tasks', 'dismiss_reason', "dismiss_reason TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'focus_tasks', 'dismiss_synced_at', 'dismiss_synced_at TEXT');
   ensureColumn(db, 'focus_tasks', 'player_restored', 'player_restored INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(db, 'focus_tasks', 'evidence_photo_path', 'evidence_photo_path TEXT');
+  ensureColumn(db, 'focus_tasks', 'evidence_photo_sha256', 'evidence_photo_sha256 TEXT');
+  ensureColumn(db, 'focus_tasks', 'evidence_photo_mime', 'evidence_photo_mime TEXT');
   ensureColumn(db, 'radar_projects', 'agent_task_count', 'agent_task_count INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'radar_projects', 'human_task_count', 'human_task_count INTEGER NOT NULL DEFAULT 0');
   ensureColumn(

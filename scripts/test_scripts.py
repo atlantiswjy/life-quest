@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import socket
 import sqlite3
@@ -21,6 +22,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import auto_harvest
+import auto_verify
 import common
 import quick_wish
 import silent_sync
@@ -728,6 +730,713 @@ class QuickWishTests(unittest.TestCase):
         self.assertEqual(payload["textOrUrl"], "Local wish text")
         self.assertEqual(payload["price"], 299)
         self.assertEqual(payload["wishType"], "experience")
+
+
+VERIFY_ENV_KEYS = (
+    "PROJECTS_JSON",
+    "MULTICA_SYNC_SCRIPT",
+    "VISION_API_URL",
+    "VISION_API_KEY",
+    "VISION_MODEL",
+    "VERIFIER_LLM_URL",
+    "VERIFIER_LLM_API_KEY",
+    "VERIFIER_LLM_MODEL",
+    "AUTO_APPROVE_CODE",
+    "FEISHU_SETTINGS_PATH",
+)
+
+
+def clear_verify_env():
+    return patch.dict(os.environ, {key: "" for key in VERIFY_ENV_KEYS})
+
+
+def pending_payload(
+    *,
+    focus_tasks: list[dict[str, object]] | None = None,
+    milestones: list[dict[str, object]] | None = None,
+    weight_logs: list[dict[str, object]] | None = None,
+) -> dict[str, object]:
+    return {
+        "pendingMilestones": milestones or [],
+        "pendingWeightLogs": weight_logs or [],
+        "pendingFocusTasks": focus_tasks or [],
+        "unreleasedEscrow": [],
+    }
+
+
+def llm_reply(content: str) -> dict[str, object]:
+    return {"choices": [{"message": {"content": content}}]}
+
+
+class AutoVerifyTests(unittest.TestCase):
+    def test_empty_pending_queue_fast_exits_without_subprocess_or_llm(self) -> None:
+        with (
+            clear_verify_env(),
+            patch("auto_verify.fetch_pending", return_value=pending_payload()),
+            patch("auto_verify.quiet_notifications", return_value=[]) as quiet,
+            patch(
+                "auto_verify.subprocess.run",
+                side_effect=AssertionError("subprocess should not run"),
+            ),
+            patch(
+                "auto_verify.request_json",
+                side_effect=AssertionError("request_json should not run"),
+            ),
+            patch(
+                "auto_verify.request_bytes",
+                side_effect=AssertionError("request_bytes should not run"),
+            ),
+        ):
+            result = auto_verify.run_once("http://life-quest.test", "test-key", auto_approve_git=True)
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["focusTasks"], [])
+        self.assertEqual(result["milestones"], [])
+        self.assertEqual(result["weightLogs"], [])
+        quiet.assert_called_once()
+
+    def test_multica_done_issue_auto_approves_linked_focus_task(self) -> None:
+        task = {
+            "id": "focus-1",
+            "title": "完成配置",
+            "projectTitle": "Demo",
+            "externalId": "focus:issue:11111111-1111-1111-1111-111111111111",
+            "spec": {"sourceRef": "GERE-44", "instruction": "", "steps": [], "doneCriteria": ""},
+            "submissionNote": "",
+            "evidenceUrl": "",
+            "hasEvidencePhoto": False,
+        }
+        issues = [
+            {
+                "id": "11111111-1111-1111-1111-111111111111",
+                "identifier": "GERE-44",
+                "status": "done",
+            }
+        ]
+        requests: list[tuple[str, str, object]] = []
+
+        def fake_request_json(method, url, payload=None, *, api_key=None, timeout=20):
+            requests.append((method, url, payload))
+            return {"ok": True}
+
+        subprocess_calls: list[tuple[list[str], dict[str, object]]] = []
+
+        def fake_run(command, **kwargs):
+            subprocess_calls.append((command, kwargs))
+            return subprocess.CompletedProcess(
+                command, 0, stdout=json.dumps(issues, ensure_ascii=False), stderr=""
+            )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            script = Path(temporary) / "sync_board.py"
+            script.write_text("", encoding="utf-8")
+            with (
+                clear_verify_env(),
+                patch.dict(os.environ, {"MULTICA_SYNC_SCRIPT": str(script)}),
+                patch("auto_verify.fetch_pending", return_value=pending_payload(focus_tasks=[task])),
+                patch("auto_verify.quiet_notifications", return_value=[]),
+                patch("auto_verify.request_json", side_effect=fake_request_json),
+                patch("auto_verify.subprocess.run", side_effect=fake_run),
+                patch("auto_verify.no_window_kwargs", return_value={"creationflags": 512}),
+            ):
+                result = auto_verify.run_once(
+                    "http://life-quest.test", "test-key", auto_approve_git=True
+                )
+
+        self.assertEqual(result["focusTasks"][0]["action"], "approved")
+        self.assertEqual(result["focusTasks"][0]["evidenceType"], "multica")
+        self.assertEqual(len(subprocess_calls), 1)
+        command, kwargs = subprocess_calls[0]
+        self.assertEqual(command[4:], ["list-issues"])
+        self.assertNotIn("--open-only", command)
+        self.assertEqual(kwargs["creationflags"], 512)
+        self.assertEqual(len(requests), 1)
+        method, url, payload = requests[0]
+        self.assertEqual(method, "POST")
+        self.assertTrue(url.endswith("/api/verifier/focus-tasks/focus-1/approve"))
+        self.assertEqual(
+            payload,
+            {
+                "evidenceType": "multica",
+                "evidenceSummary": "Multica 看板对应事项已结案完成",
+                "verifiedBy": "auto-multica-v4",
+            },
+        )
+
+    def test_ai_adjudicator_approves_with_screenshot_and_closes_multica_issue(self) -> None:
+        task = {
+            "id": "focus-2",
+            "title": "完成部署",
+            "projectTitle": "Demo",
+            "externalId": "focus:issue:22222222-2222-2222-2222-222222222222",
+            "spec": {
+                "sourceRef": "GERE-45",
+                "instruction": "部署",
+                "steps": ["运行部署"],
+                "doneCriteria": "页面可访问",
+            },
+            "submissionNote": "已完成部署并截图",
+            "evidenceUrl": "",
+            "hasEvidencePhoto": True,
+        }
+        requests: list[tuple[str, str, object, str | None]] = []
+        llm_payloads: list[dict[str, object]] = []
+
+        def fake_request_json(method, url, payload=None, *, api_key=None, timeout=20):
+            requests.append((method, url, payload, api_key))
+            if url.endswith("/chat/completions"):
+                llm_payloads.append(payload)
+                return llm_reply(
+                    json.dumps(
+                        {
+                            "verdict": "approve",
+                            "confidence": 0.92,
+                            "evidence_type": "screenshot",
+                            "reason": "截图显示部署页面已正常访问",
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+            return {"ok": True}
+
+        subprocess_calls: list[tuple[list[str], dict[str, object]]] = []
+
+        def fake_run(command, **kwargs):
+            subprocess_calls.append((command, kwargs))
+            return subprocess.CompletedProcess(command, 0, stdout="{}", stderr="")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            script = Path(temporary) / "sync_board.py"
+            script.write_text("", encoding="utf-8")
+            with (
+                clear_verify_env(),
+                patch.dict(
+                    os.environ,
+                    {
+                        "MULTICA_SYNC_SCRIPT": str(script),
+                        "VERIFIER_LLM_URL": "http://llm.test/v1",
+                        "VERIFIER_LLM_API_KEY": "llm-key",
+                        "VERIFIER_LLM_MODEL": "judge-model",
+                    },
+                ),
+                patch("auto_verify.fetch_pending", return_value=pending_payload(focus_tasks=[task])),
+                patch("auto_verify.quiet_notifications", return_value=[]),
+                patch("auto_verify.load_multica_issues", return_value=[]),
+                patch("auto_verify._project_records", return_value=[]),
+                patch("auto_verify._sync_project_records", return_value=[]),
+                patch(
+                    "auto_verify.request_bytes",
+                    return_value=(b"fake-png-bytes", "image/png"),
+                ) as request_bytes_mock,
+                patch("auto_verify.request_json", side_effect=fake_request_json),
+                patch("auto_verify.subprocess.run", side_effect=fake_run),
+                patch("auto_verify.no_window_kwargs", return_value={"creationflags": 512}),
+            ):
+                result = auto_verify.run_once(
+                    "http://life-quest.test", "test-key", auto_approve_git=True
+                )
+
+        self.assertEqual(result["focusTasks"][0]["action"], "approved")
+        self.assertTrue(result["focusTasks"][0]["closedMulticaIssue"])
+        request_bytes_mock.assert_called_once_with(
+            "http://life-quest.test/api/verifier/focus-tasks/focus-2/photo",
+            api_key="test-key",
+            timeout=30,
+            max_bytes=auto_verify.MAX_EVIDENCE_PHOTO_BYTES,
+            allowed_content_types=auto_verify.ALLOWED_EVIDENCE_CONTENT_TYPES,
+        )
+        approve_calls = [call for call in requests if call[1].endswith("/approve")]
+        self.assertEqual(len(approve_calls), 1)
+        self.assertTrue(approve_calls[0][1].endswith("/api/verifier/focus-tasks/focus-2/approve"))
+        self.assertEqual(approve_calls[0][2]["verifiedBy"], "auto-ai-v4")
+        self.assertEqual(approve_calls[0][2]["evidenceType"], "screenshot")
+        self.assertIn("截图显示部署页面已正常访问", approve_calls[0][2]["evidenceSummary"])
+
+        user_content = llm_payloads[0]["messages"][1]["content"]
+        self.assertEqual(user_content[0]["type"], "text")
+        self.assertIn("任务标题：完成部署", user_content[0]["text"])
+        self.assertIn("验收标准：页面可访问", user_content[0]["text"])
+        self.assertIn("无近72小时代码提交", user_content[0]["text"])
+        self.assertEqual(user_content[1]["type"], "image_url")
+        self.assertTrue(user_content[1]["image_url"]["url"].startswith("data:image/png;base64,"))
+
+        close_calls = [call for call in subprocess_calls if "close-issue" in call[0]]
+        self.assertEqual(len(close_calls), 1)
+        command, kwargs = close_calls[0]
+        self.assertEqual(command[command.index("--ref") + 1], "22222222-2222-2222-2222-222222222222")
+        self.assertEqual(command[command.index("--status") + 1], "done")
+        comment = command[command.index("--comment") + 1]
+        self.assertTrue(comment.startswith("人生赏金自动核验通过："))
+        self.assertIn("截图显示部署页面已正常访问", comment)
+        self.assertEqual(kwargs["creationflags"], 512)
+
+    def test_ai_anti_cheat_guard_rejects_unverifiable_self_report(self) -> None:
+        task = {
+            "id": "focus-3",
+            "title": "学习新技能",
+            "projectTitle": "Demo",
+            "externalId": "focus:issue:33333333-3333-3333-3333-333333333333",
+            "spec": {"sourceRef": "GERE-46", "instruction": "", "steps": [], "doneCriteria": "掌握"},
+            "submissionNote": "我已经非常详细地完成了全部步骤，所有结果都已上线验证通过！",
+            "submittedAt": "2026-03-01T10:00:00.000Z",
+            "evidenceUrl": "https://user:secret@example.com/private",
+            "hasEvidencePhoto": False,
+        }
+        requests: list[tuple[str, str, object]] = []
+        llm_prompts: list[str] = []
+
+        def fake_request_json(method, url, payload=None, *, api_key=None, timeout=20):
+            requests.append((method, url, payload))
+            if url.endswith("/chat/completions"):
+                if isinstance(payload, dict):
+                    llm_prompts.append(json.dumps(payload, ensure_ascii=False))
+                return llm_reply(
+                    json.dumps(
+                        {
+                            "verdict": "approve",
+                            "confidence": 0.95,
+                            "evidence_type": "screenshot",
+                            "reason": "看起来已经完成",
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+            return {"ok": True}
+
+        with (
+            clear_verify_env(),
+            patch.dict(
+                os.environ,
+                {
+                    "VERIFIER_LLM_URL": "http://llm.test/v1",
+                    "VERIFIER_LLM_MODEL": "judge-model",
+                },
+            ),
+            patch("auto_verify.fetch_pending", return_value=pending_payload(focus_tasks=[task])),
+            patch("auto_verify.quiet_notifications", return_value=[]),
+            patch("auto_verify.load_multica_issues", return_value=[]),
+            patch("auto_verify._project_records", return_value=[]),
+            patch("auto_verify._sync_project_records", return_value=[]),
+            patch("auto_verify.request_json", side_effect=fake_request_json),
+            patch(
+                "auto_verify.subprocess.run",
+                side_effect=AssertionError("subprocess should not run"),
+            ),
+        ):
+            result = auto_verify.run_once(
+                "http://life-quest.test", "test-key", auto_approve_git=True
+            )
+
+        self.assertEqual(result["focusTasks"][0]["action"], "rejected")
+        self.assertTrue(result["focusTasks"][0]["guardBlocked"])
+        self.assertEqual(
+            result["focusTasks"][0]["reason"],
+            "缺少可核验的提交记录、截图或公开链接，请补充截图或链接后再提交",
+        )
+        # Credential-bearing URL was sanitized out before reaching the LLM
+        self.assertTrue(llm_prompts)
+        self.assertNotIn("user:secret", llm_prompts[0])
+        approve_calls = [call for call in requests if call[1].endswith("/approve")]
+        reject_calls = [call for call in requests if call[1].endswith("/reject")]
+        self.assertEqual(approve_calls, [])
+        self.assertEqual(len(reject_calls), 1)
+        self.assertEqual(
+            reject_calls[0][2],
+            {
+                "reason": "缺少可核验的提交记录、截图或公开链接，请补充截图或链接后再提交",
+                "verifiedBy": "auto-ai-v4",
+                "expectedSubmittedAt": "2026-03-01T10:00:00.000Z",
+            },
+        )
+
+    def test_ai_guard_blocks_mismatched_evidence_type_and_prose_wrapped_json(self) -> None:
+        # 1. Model claims 'screenshot' when only a public URL exists -> blocked (left_pending)
+        task = {
+            "id": "focus-mismatch",
+            "title": "发布链接",
+            "projectTitle": "Demo",
+            "spec": {"instruction": "", "steps": [], "doneCriteria": "公开可访问"},
+            "submissionNote": "已发布",
+            "submittedAt": "2026-03-01T11:00:00.000Z",
+            "evidenceUrl": "https://example.com/release",
+            "hasEvidencePhoto": False,
+        }
+        requests: list[tuple[str, str, object]] = []
+
+        def fake_request_json(method, url, payload=None, *, api_key=None, timeout=20):
+            requests.append((method, url, payload))
+            if url.endswith("/chat/completions"):
+                return llm_reply(
+                    json.dumps(
+                        {
+                            "verdict": "approve",
+                            "confidence": 0.95,
+                            "evidence_type": "screenshot",
+                            "reason": "截图清晰",
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+            return {"ok": True}
+
+        with (
+            clear_verify_env(),
+            patch.dict(
+                os.environ,
+                {
+                    "VERIFIER_LLM_URL": "http://llm.test/v1",
+                    "VERIFIER_LLM_MODEL": "judge-model",
+                },
+            ),
+            patch("auto_verify.fetch_pending", return_value=pending_payload(focus_tasks=[task])),
+            patch("auto_verify.quiet_notifications", return_value=[]),
+            patch("auto_verify.load_multica_issues", return_value=[]),
+            patch("auto_verify._project_records", return_value=[]),
+            patch("auto_verify._sync_project_records", return_value=[]),
+            patch("auto_verify.request_json", side_effect=fake_request_json),
+        ):
+            result = auto_verify.run_once(
+                "http://life-quest.test", "test-key", auto_approve_git=True
+            )
+
+        self.assertEqual(result["focusTasks"][0]["action"], "left_pending")
+        self.assertTrue(result["focusTasks"][0]["guardBlocked"])
+        self.assertEqual([c for c in requests if c[1].endswith("/approve")], [])
+
+        # 2. Prose-wrapped JSON is strictly rejected by _json_content
+        with self.assertRaises(json.JSONDecodeError):
+            auto_verify._json_content(
+                'Sure! Here is my verdict: {"verdict":"approve","confidence":0.95,"evidence_type":"url","reason":"ok"}'
+            )
+
+        # 3. Query/fragment credential-bearing URLs (including second '?') are stripped by _sanitize_public_http_url
+        self.assertEqual(
+            auto_verify._sanitize_public_http_url("https://example.com/doc?access_token=dummy&next=/view?page=2"),
+            "",
+        )
+        self.assertEqual(
+            auto_verify._sanitize_public_http_url("https://example.com/doc#access_token=dummy&next=/view?page=2"),
+            "",
+        )
+        self.assertEqual(
+            auto_verify._sanitize_public_http_url("https://example.com/doc#/route?access_token=dummy-123"),
+            "",
+        )
+        self.assertEqual(
+            auto_verify._sanitize_public_http_url("https://example.com/doc?page=2#section-1"),
+            "https://example.com/doc?page=2#section-1",
+        )
+
+    def test_llm_config_is_atomic_and_never_mixes_vision_key(self) -> None:
+        with (
+            clear_verify_env(),
+            patch.dict(
+                os.environ,
+                {
+                    "VISION_API_URL": "http://vision.test/v1",
+                    "VISION_API_KEY": "vision-secret-key",
+                    "VISION_MODEL": "vision-model",
+                    "VERIFIER_LLM_URL": "http://other-llm.test/v1",
+                    "VERIFIER_LLM_MODEL": "other-model",
+                },
+            ),
+        ):
+            url, key, model = auto_verify._llm_config()
+            self.assertEqual(url, "http://other-llm.test/v1")
+            self.assertEqual(key, "")
+            self.assertEqual(model, "other-model")
+
+        with (
+            clear_verify_env(),
+            patch.dict(
+                os.environ,
+                {
+                    "VISION_API_URL": "http://vision.test/v1",
+                    "VISION_API_KEY": "vision-secret-key",
+                    "VISION_MODEL": "vision-model",
+                },
+            ),
+        ):
+            url, key, model = auto_verify._llm_config()
+            self.assertEqual((url, key, model), ("http://vision.test/v1", "vision-secret-key", "vision-model"))
+
+    def test_request_bytes_enforces_mime_and_max_bytes_before_full_read(self) -> None:
+        class FakeHeaders:
+            def __init__(self, content_type: str, content_length: str | None = None):
+                self._ct = content_type
+                self._cl = content_length
+
+            def get_content_type(self) -> str:
+                return self._ct
+
+            def get(self, key: str, default=None):
+                if key.lower() == "content-length":
+                    return self._cl
+                return default
+
+        class FakeResponse:
+            def __init__(self, data: bytes, content_type: str, content_length: str | None = None):
+                self._data = data
+                self.headers = FakeHeaders(content_type, content_length)
+                self.read_called = False
+
+            def read(self, n: int = -1) -> bytes:
+                self.read_called = True
+                return self._data if n < 0 else self._data[:n]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        bad_mime = FakeResponse(b"<html>nope</html>", "text/html")
+        with patch("common.urllib.request.urlopen", return_value=bad_mime):
+            with self.assertRaises(ValueError):
+                auto_verify.request_bytes(
+                    "http://life-quest.test/photo",
+                    max_bytes=1024,
+                    allowed_content_types=auto_verify.ALLOWED_EVIDENCE_CONTENT_TYPES,
+                )
+        self.assertFalse(bad_mime.read_called)
+
+        oversize = FakeResponse(b"x" * 2048, "image/png", "2048")
+        with patch("common.urllib.request.urlopen", return_value=oversize):
+            with self.assertRaises(ValueError):
+                auto_verify.request_bytes(
+                    "http://life-quest.test/photo",
+                    max_bytes=1024,
+                    allowed_content_types=auto_verify.ALLOWED_EVIDENCE_CONTENT_TYPES,
+                )
+        self.assertFalse(oversize.read_called)
+
+        stream_oversize = FakeResponse(b"x" * 2048, "image/png", None)
+        with patch("common.urllib.request.urlopen", return_value=stream_oversize):
+            with self.assertRaises(ValueError):
+                auto_verify.request_bytes(
+                    "http://life-quest.test/photo",
+                    max_bytes=1024,
+                    allowed_content_types=auto_verify.ALLOWED_EVIDENCE_CONTENT_TYPES,
+                )
+
+    def test_ai_adjudicator_auto_rejects_with_reason(self) -> None:
+        task = {
+            "id": "focus-4",
+            "title": "整理发票",
+            "projectTitle": "Demo",
+            "externalId": "focus:issue:44444444-4444-4444-4444-444444444444",
+            "spec": {"sourceRef": "GERE-47", "instruction": "", "steps": [], "doneCriteria": "发票齐全"},
+            "submissionNote": "已整理完成",
+            "evidenceUrl": "",
+            "hasEvidencePhoto": False,
+        }
+        requests: list[tuple[str, str, object]] = []
+
+        def fake_request_json(method, url, payload=None, *, api_key=None, timeout=20):
+            requests.append((method, url, payload))
+            if url.endswith("/chat/completions"):
+                return llm_reply(
+                    json.dumps(
+                        {
+                            "verdict": "reject",
+                            "confidence": 0.85,
+                            "evidence_type": "screenshot",
+                            "reason": "截图未显示完成结果，请补充完成后的页面截图",
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+            return {"ok": True}
+
+        with (
+            clear_verify_env(),
+            patch.dict(
+                os.environ,
+                {
+                    "VERIFIER_LLM_URL": "http://llm.test/v1",
+                    "VERIFIER_LLM_MODEL": "judge-model",
+                },
+            ),
+            patch("auto_verify.fetch_pending", return_value=pending_payload(focus_tasks=[task])),
+            patch("auto_verify.quiet_notifications", return_value=[]),
+            patch("auto_verify.load_multica_issues", return_value=[]),
+            patch("auto_verify._project_records", return_value=[]),
+            patch("auto_verify._sync_project_records", return_value=[]),
+            patch("auto_verify.request_json", side_effect=fake_request_json),
+        ):
+            result = auto_verify.run_once(
+                "http://life-quest.test", "test-key", auto_approve_git=True
+            )
+
+        self.assertEqual(result["focusTasks"][0]["action"], "rejected")
+        reject_calls = [call for call in requests if call[1].endswith("/reject")]
+        self.assertEqual(len(reject_calls), 1)
+        self.assertTrue(reject_calls[0][1].endswith("/api/verifier/focus-tasks/focus-4/reject"))
+        self.assertEqual(
+            reject_calls[0][2],
+            {
+                "reason": "截图未显示完成结果，请补充完成后的页面截图",
+                "verifiedBy": "auto-ai-v4",
+            },
+        )
+
+    def test_ai_adjudicator_rejects_boolean_confidence_and_malformed_json(self) -> None:
+        invalid_contents = (
+            json.dumps(
+                {
+                    "verdict": "approve",
+                    "confidence": True,
+                    "evidence_type": "screenshot",
+                    "reason": "看起来完成",
+                },
+                ensure_ascii=False,
+            ),
+            "not-json-at-all",
+            json.dumps(
+                {
+                    "verdict": "approve",
+                    "confidence": 0.99,
+                    "evidence_type": "screenshot",
+                    "reason": "",
+                },
+                ensure_ascii=False,
+            ),
+        )
+        for content in invalid_contents:
+            with self.subTest(content=content):
+                task = {
+                    "id": "focus-5",
+                    "title": "修复问题",
+                    "projectTitle": "Demo",
+                    "externalId": "focus:issue:55555555-5555-5555-5555-555555555555",
+                    "spec": {
+                        "sourceRef": "GERE-48",
+                        "instruction": "",
+                        "steps": [],
+                        "doneCriteria": "问题修复",
+                    },
+                    "submissionNote": "这是一段足够长的具体完成说明用于测试",
+                    "evidenceUrl": "",
+                    "hasEvidencePhoto": False,
+                }
+                requests: list[tuple[str, str, object]] = []
+
+                def fake_request_json(method, url, payload=None, *, api_key=None, timeout=20):
+                    requests.append((method, url, payload))
+                    if url.endswith("/chat/completions"):
+                        return llm_reply(content)
+                    return {"ok": True}
+
+                with (
+                    clear_verify_env(),
+                    patch.dict(
+                        os.environ,
+                        {
+                            "VERIFIER_LLM_URL": "http://llm.test/v1",
+                            "VERIFIER_LLM_MODEL": "judge-model",
+                        },
+                    ),
+                    patch(
+                        "auto_verify.fetch_pending",
+                        return_value=pending_payload(focus_tasks=[task]),
+                    ),
+                    patch("auto_verify.quiet_notifications", return_value=[]),
+                    patch("auto_verify.load_multica_issues", return_value=[]),
+                    patch("auto_verify._project_records", return_value=[]),
+                    patch("auto_verify._sync_project_records", return_value=[]),
+                    patch("auto_verify.request_json", side_effect=fake_request_json),
+                ):
+                    result = auto_verify.run_once(
+                        "http://life-quest.test", "test-key", auto_approve_git=True
+                    )
+
+                self.assertEqual(result["focusTasks"][0]["action"], "left_pending")
+                self.assertNotIn(
+                    "/approve", " ".join(call[1] for call in requests)
+                )
+                self.assertNotIn(
+                    "/reject", " ".join(call[1] for call in requests)
+                )
+
+    def test_weight_mismatch_auto_rejects_with_chinese_reason(self) -> None:
+        log = {"id": "weight-1", "weightKg": 70.0}
+        requests: list[tuple[str, str, object]] = []
+
+        def fake_request_json(method, url, payload=None, *, api_key=None, timeout=20):
+            requests.append((method, url, payload))
+            if url.endswith("/chat/completions"):
+                return llm_reply(
+                    json.dumps(
+                        {
+                            "readable": True,
+                            "weight_kg": 71.2,
+                            "is_real_scale_photo": True,
+                            "reason": "clear",
+                        }
+                    )
+                )
+            return {"ok": True}
+
+        with (
+            clear_verify_env(),
+            patch.dict(
+                os.environ,
+                {
+                    "VISION_API_URL": "http://vision.test/v1",
+                    "VISION_API_KEY": "vision-key",
+                    "VISION_MODEL": "vision-model",
+                },
+            ),
+            patch(
+                "auto_verify.fetch_pending",
+                return_value=pending_payload(weight_logs=[log]),
+            ),
+            patch("auto_verify.quiet_notifications", return_value=[]),
+            patch("auto_verify.request_bytes", return_value=(b"fake-jpeg", "image/jpeg")),
+            patch("auto_verify.request_json", side_effect=fake_request_json),
+            patch(
+                "auto_verify.subprocess.run",
+                side_effect=AssertionError("subprocess should not run"),
+            ),
+        ):
+            result = auto_verify.run_once(
+                "http://life-quest.test", "test-key", auto_approve_git=True
+            )
+
+        self.assertEqual(result["weightLogs"][0]["action"], "rejected")
+        self.assertIn("0.3kg", result["weightLogs"][0]["reason"])
+        reject_calls = [call for call in requests if call[1].endswith("/reject")]
+        self.assertEqual(len(reject_calls), 1)
+        self.assertTrue(reject_calls[0][1].endswith("/api/verifier/weight-logs/weight-1/reject"))
+        self.assertEqual(reject_calls[0][2]["verifiedBy"], "auto-vision")
+
+    def test_main_enables_auto_approve_from_env_or_cli_flag(self) -> None:
+        cases = (
+            ({"AUTO_APPROVE_CODE": "YES"}, ["auto_verify.py"]),
+            ({"AUTO_APPROVE_CODE": ""}, ["auto_verify.py", "--auto-approve-git"]),
+        )
+        for env_values, argv in cases:
+            with self.subTest(env_values=env_values, argv=argv):
+                with (
+                    clear_verify_env(),
+                    patch.dict(
+                        os.environ,
+                        {
+                            "LIFE_QUEST_URL": "http://life-quest.test",
+                            "VERIFIER_API_KEY": "test-key",
+                            **env_values,
+                        },
+                    ),
+                    patch("auto_verify.load_env_file"),
+                    patch.object(sys, "argv", argv),
+                    patch("auto_verify.run_once", return_value={"ok": True}) as run_once,
+                ):
+                    code = auto_verify.main()
+
+                self.assertEqual(code, 0)
+                run_once.assert_called_once_with(
+                    "http://life-quest.test", "test-key", auto_approve_git=True
+                )
 
 
 if __name__ == "__main__":

@@ -1815,6 +1815,466 @@ describe('v2 schema migration and photo storage', () => {
   });
 });
 
+describe('v4.2 evidence screenshots', () => {
+  interface DiskEvidenceContext extends TestContext {
+    tempDir: string;
+  }
+
+  function createDiskEvidenceContext(): DiskEvidenceContext {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'life-quest-evidence-'));
+    const db = openDatabase(path.join(tempDir, 'life-quest.db'), {
+      seed: true,
+      now: new Date(BASE_CLOCK),
+    });
+    return {
+      ...createTestContext({ db, verifierApiKey: VERIFIER_KEY }),
+      tempDir,
+    };
+  }
+
+  it('stores valid focus task and milestone photos and serves them to player and verifier', async () => {
+    const vctx = createDiskEvidenceContext();
+    try {
+      const vapi = verifierApi(vctx);
+      const playerCookie = await login(vctx);
+      const player = authed(vctx, playerCookie);
+
+      const created = await vapi.post('/api/verifier/goals').send({
+        title: '截图验收目标',
+        category: 'project',
+        milestones: [{ title: '交付截图', rewardAmount: 20 }],
+      });
+      expect(created.status).toBe(200);
+      const milestoneId = (created.body.goal.milestones as Milestone[])[0].id;
+
+      const synced = await vapi.post('/api/verifier/sync-projects').send({
+        projects: [],
+        focusTasks: [
+          {
+            externalId: 'task-evidence-photo',
+            title: '上传验收截图',
+            priorityScore: 80,
+            baseRewardAmount: 20,
+          },
+        ],
+      });
+      expect(synced.status).toBe(200);
+      const taskId = (synced.body.bootstrap.focusTasks as FocusTask[])[0].id;
+
+      const milestoneBytes = pngBuffer(701);
+      const taskBytes = pngBuffer(702);
+      const milestoneSubmitted = await player
+        .post(`/api/milestones/${milestoneId}/submit`)
+        .send({ note: '里程碑截图', photoBase64: photoDataUrl(milestoneBytes) });
+      expect(milestoneSubmitted.status).toBe(200);
+      expect(milestoneSubmitted.body.milestone).toMatchObject({
+        hasEvidencePhoto: true,
+        evidencePhotoUrl: `/api/milestones/${encodeURIComponent(milestoneId)}/photo`,
+      });
+
+      const taskSubmitted = await player
+        .post(`/api/focus-tasks/${taskId}/submit`)
+        .send({ note: '任务截图', photoBase64: photoDataUrl(taskBytes) });
+      expect(taskSubmitted.status).toBe(200);
+      expect(taskSubmitted.body.focusTask).toMatchObject({
+        hasEvidencePhoto: true,
+        evidencePhotoUrl: `/api/focus-tasks/${encodeURIComponent(taskId)}/photo`,
+      });
+
+      const uploadsDir = path.join(vctx.tempDir, 'uploads');
+      const files = fs.readdirSync(uploadsDir).sort();
+      expect(files).toEqual([
+        expect.stringMatching(/^evidence-focus-task-[0-9a-f-]{36}\.png$/),
+        expect.stringMatching(/^evidence-milestone-[0-9a-f-]{36}\.png$/),
+      ]);
+      for (const fileName of files) {
+        expect(path.basename(fileName)).toBe(fileName);
+      }
+
+      const milestoneRow = vctx.db
+        .prepare('SELECT evidence_photo_path, evidence_photo_sha256, evidence_photo_mime FROM milestones WHERE id = ?')
+        .get(milestoneId) as { evidence_photo_path: string; evidence_photo_sha256: string; evidence_photo_mime: string };
+      expect(milestoneRow.evidence_photo_path).toContain(path.join(vctx.tempDir, 'uploads'));
+      expect(milestoneRow.evidence_photo_mime).toBe('image/png');
+      expect(milestoneRow.evidence_photo_sha256).toHaveLength(64);
+
+      expect((await request(vctx.app).get(`/api/milestones/${milestoneId}/photo`)).status).toBe(401);
+      expect((await request(vctx.app).get(`/api/focus-tasks/${taskId}/photo`)).status).toBe(401);
+
+      for (const [url, bytes] of [
+        [`/api/milestones/${milestoneId}/photo`, milestoneBytes],
+        [`/api/focus-tasks/${taskId}/photo`, taskBytes],
+      ] as const) {
+        const playerPhoto = await request(vctx.app)
+          .get(url)
+          .set('Cookie', playerCookie)
+          .buffer(true)
+          .parse(binaryParser);
+        expect(playerPhoto.status).toBe(200);
+        expect(playerPhoto.headers['x-content-type-options']).toBe('nosniff');
+        expect(playerPhoto.headers['cache-control']).toBe('private, no-store');
+        expect(playerPhoto.headers['content-type']).toContain('image/png');
+        expect(Buffer.compare(playerPhoto.body, bytes)).toBe(0);
+
+        const verifierPhoto = await vapi
+          .get(url.replace('/api/', '/api/verifier/'))
+          .buffer(true)
+          .parse(binaryParser);
+        expect(verifierPhoto.status).toBe(200);
+        expect(verifierPhoto.headers['x-content-type-options']).toBe('nosniff');
+        expect(verifierPhoto.headers['cache-control']).toBe('private, no-store');
+        expect(Buffer.compare(verifierPhoto.body, bytes)).toBe(0);
+      }
+
+      const pending = await vapi.get('/api/verifier/pending');
+      expect(pending.status).toBe(200);
+      expect(
+        (pending.body.pendingMilestones as Milestone[]).find((milestone) => milestone.id === milestoneId),
+      ).toMatchObject({ hasEvidencePhoto: true });
+      expect(
+        (pending.body.pendingFocusTasks as FocusTask[]).find((task) => task.id === taskId),
+      ).toMatchObject({ hasEvidencePhoto: true });
+    } finally {
+      vctx.db.close();
+      fs.rmSync(vctx.tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects fake image bytes and duplicate screenshots across record types', async () => {
+    const vctx = createTestContext({ verifierApiKey: VERIFIER_KEY });
+    try {
+      const vapi = verifierApi(vctx);
+      const playerCookie = await login(vctx);
+      const player = authed(vctx, playerCookie);
+
+      const created = await vapi.post('/api/verifier/goals').send({
+        title: '防重用目标',
+        category: 'project',
+        milestones: [{ title: '防重里程碑', rewardAmount: 20 }],
+      });
+      expect(created.status).toBe(200);
+      const milestoneId = (created.body.goal.milestones as Milestone[])[0].id;
+      const synced = await vapi.post('/api/verifier/sync-projects').send({
+        projects: [],
+        focusTasks: [
+          {
+            externalId: 'task-duplicate-photo',
+            title: '防重任务',
+            priorityScore: 70,
+            baseRewardAmount: 20,
+          },
+        ],
+      });
+      expect(synced.status).toBe(200);
+      const taskId = (synced.body.bootstrap.focusTasks as FocusTask[])[0].id;
+
+      const fakePng = Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        Buffer.alloc(25),
+      ]);
+      const invalid = await player
+        .post(`/api/focus-tasks/${taskId}/submit`)
+        .send({ photoBase64: photoDataUrl(fakePng) });
+      expect(invalid.status).toBe(400);
+      expect(invalid.body.error).toBe('INVALID_PHOTO');
+
+      const sharedBytes = pngBuffer(801);
+      const weight = await player.post('/api/goals/goal-weight-demo/weight').send({
+        weightKg: 71.5,
+        photoBase64: photoDataUrl(sharedBytes),
+      });
+      expect(weight.status).toBe(200);
+
+      const duplicateMilestone = await player
+        .post(`/api/milestones/${milestoneId}/submit`)
+        .send({ photoBase64: photoDataUrl(sharedBytes) });
+      expect(duplicateMilestone.status).toBe(409);
+      expect(duplicateMilestone.body.error).toBe('DUPLICATE_PHOTO');
+      expect(duplicateMilestone.body.message).toBe('这张截图已在其他记录中使用过，请提交本次新的凭证截图');
+
+      const duplicateTask = await player
+        .post(`/api/focus-tasks/${taskId}/submit`)
+        .send({ photoBase64: photoDataUrl(sharedBytes) });
+      expect(duplicateTask.status).toBe(409);
+      expect(duplicateTask.body.error).toBe('DUPLICATE_PHOTO');
+    } finally {
+      vctx.db.close();
+    }
+  });
+
+  it('keeps evidence photos optional and preserves them on resubmission without a new photo', async () => {
+    const vctx = createDiskEvidenceContext();
+    try {
+      const vapi = verifierApi(vctx);
+      const playerCookie = await login(vctx);
+      const player = authed(vctx, playerCookie);
+
+      const created = await vapi.post('/api/verifier/goals').send({
+        title: '可选截图目标',
+        category: 'project',
+        milestones: [
+          { title: '无图里程碑', rewardAmount: 10 },
+          { title: '保留截图里程碑', rewardAmount: 10 },
+        ],
+      });
+      expect(created.status).toBe(200);
+      const milestones = created.body.goal.milestones as Milestone[];
+      const synced = await vapi.post('/api/verifier/sync-projects').send({
+        projects: [],
+        focusTasks: [
+          { externalId: 'task-no-photo', title: '无图任务', priorityScore: 50, baseRewardAmount: 10 },
+          { externalId: 'task-keep-photo', title: '保留截图任务', priorityScore: 60, baseRewardAmount: 10 },
+        ],
+      });
+      expect(synced.status).toBe(200);
+      const tasks = synced.body.bootstrap.focusTasks as FocusTask[];
+      const optionalTask = tasks.find((task) => task.externalId === 'task-no-photo')!;
+      const preservedTask = tasks.find((task) => task.externalId === 'task-keep-photo')!;
+
+      const optionalTaskSubmitted = await player
+        .post(`/api/focus-tasks/${optionalTask.id}/submit`)
+        .send({ note: '文字说明' });
+      expect(optionalTaskSubmitted.status).toBe(200);
+      expect(optionalTaskSubmitted.body.focusTask).toMatchObject({
+        hasEvidencePhoto: false,
+        evidencePhotoUrl: null,
+      });
+
+      const optionalMilestoneSubmitted = await player
+        .post(`/api/milestones/${milestones[0].id}/submit`)
+        .send({ note: '文字说明' });
+      expect(optionalMilestoneSubmitted.status).toBe(200);
+      expect(optionalMilestoneSubmitted.body.milestone).toMatchObject({
+        hasEvidencePhoto: false,
+        evidencePhotoUrl: null,
+      });
+
+      const preservedTaskSubmitted = await player
+        .post(`/api/focus-tasks/${preservedTask.id}/submit`)
+        .send({ photoBase64: photoDataUrl(pngBuffer(901)) });
+      expect(preservedTaskSubmitted.status).toBe(200);
+      const withdrawn = await player.post(`/api/focus-tasks/${preservedTask.id}/withdraw`).send({});
+      expect(withdrawn.status).toBe(200);
+      const resubmittedTask = await player
+        .post(`/api/focus-tasks/${preservedTask.id}/submit`)
+        .send({ note: '补充后重新提交' });
+      expect(resubmittedTask.status).toBe(200);
+      expect(resubmittedTask.body.focusTask).toMatchObject({
+        hasEvidencePhoto: true,
+        evidencePhotoUrl: `/api/focus-tasks/${encodeURIComponent(preservedTask.id)}/photo`,
+      });
+
+      const preservedMilestoneSubmitted = await player
+        .post(`/api/milestones/${milestones[1].id}/submit`)
+        .send({ photoBase64: photoDataUrl(pngBuffer(902)) });
+      expect(preservedMilestoneSubmitted.status).toBe(200);
+      const rejected = await vapi
+        .post(`/api/verifier/milestones/${milestones[1].id}/reject`)
+        .send({ reason: '请补充说明' });
+      expect(rejected.status).toBe(200);
+      const resubmittedMilestone = await player
+        .post(`/api/milestones/${milestones[1].id}/submit`)
+        .send({ note: '已补充说明' });
+      expect(resubmittedMilestone.status).toBe(200);
+      expect(resubmittedMilestone.body.milestone).toMatchObject({
+        hasEvidencePhoto: true,
+        evidencePhotoUrl: `/api/milestones/${encodeURIComponent(milestones[1].id)}/photo`,
+      });
+    } finally {
+      vctx.db.close();
+      fs.rmSync(vctx.tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces symmetric photo dedup, stale submission locks, legacy URL sanitization, in-memory metadata, and orphan cleanup', async () => {
+    // 1. In-memory DB: hasEvidencePhoto is true and photo is retrievable, plus symmetric dedup focus_task -> weight_log
+    const memCtx = createTestContext({ verifierApiKey: VERIFIER_KEY });
+    try {
+      const vapi = verifierApi(memCtx);
+      const playerCookie = await login(memCtx);
+      const player = authed(memCtx, playerCookie);
+
+      const synced = await vapi.post('/api/verifier/sync-projects').send({
+        projects: [],
+        focusTasks: [
+          { externalId: 'task-mem-1', title: '内存截图任务', priorityScore: 80, baseRewardAmount: 40 },
+        ],
+      });
+      const taskId = (synced.body.bootstrap.focusTasks as FocusTask[]).find(
+        (t) => t.externalId === 'task-mem-1',
+      )!.id;
+
+      const sharedPng = pngBuffer(951);
+      const submitted1 = await player
+        .post(`/api/focus-tasks/${taskId}/submit`)
+        .send({ note: '首次提交', photoBase64: photoDataUrl(sharedPng) });
+      expect(submitted1.status).toBe(200);
+      expect(submitted1.body.focusTask.hasEvidencePhoto).toBe(true);
+      expect(submitted1.body.focusTask.evidencePhotoUrl).toBe(`/api/focus-tasks/${encodeURIComponent(taskId)}/photo`);
+      const photoRes = await vapi.get(`/api/verifier/focus-tasks/${taskId}/photo`);
+      expect(photoRes.status).toBe(200);
+
+      // Symmetric dedup: same screenshot cannot be reused as weight evidence
+      const dupWeight = await player
+        .post('/api/goals/goal-weight-demo/weight')
+        .send({ weightKg: 74.5, photoBase64: photoDataUrl(sharedPng) });
+      expect(dupWeight.status).toBe(409);
+      expect(dupWeight.body.error).toBe('DUPLICATE_PHOTO');
+
+      // Stale focus-task verdict after withdraw + resubmit is blocked by expectedSubmittedAt
+      const firstSubmittedAt = submitted1.body.focusTask.submittedAt as string;
+      expect((await player.post(`/api/focus-tasks/${taskId}/withdraw`).send({})).status).toBe(200);
+      const submitted2 = await player
+        .post(`/api/focus-tasks/${taskId}/submit`)
+        .send({ note: '重新提交' });
+      expect(submitted2.status).toBe(200);
+      expect(submitted2.body.focusTask.submittedAt).not.toBe(firstSubmittedAt);
+
+      const staleFocusApprove = await vapi.post(`/api/verifier/focus-tasks/${taskId}/approve`).send({
+        evidenceType: 'screenshot',
+        evidenceSummary: '旧裁决',
+        expectedSubmittedAt: firstSubmittedAt,
+      });
+      expect(staleFocusApprove.status).toBe(409);
+      expect(staleFocusApprove.body.error).toBe('STALE_SUBMISSION');
+
+      // Milestone non-pending and stale expectedSubmittedAt blocked
+      const created = await vapi.post('/api/verifier/goals').send({
+        title: '状态锁目标',
+        category: 'project',
+        milestones: [{ title: '阶段一', rewardAmount: 60 }],
+      });
+      const milestoneId = (created.body.goal.milestones as Milestone[])[0].id;
+
+      // Idle milestone cannot be approved or rejected
+      expect(
+        (
+          await vapi.post(`/api/verifier/milestones/${milestoneId}/approve`).send({
+            evidenceType: 'git',
+            evidenceSummary: '未提交',
+          })
+        ).status,
+      ).toBe(409);
+      expect(
+        (
+          await vapi.post(`/api/verifier/milestones/${milestoneId}/reject`).send({
+            reason: '未提交',
+          })
+        ).status,
+      ).toBe(409);
+
+      const msSub1 = await player.post(`/api/milestones/${milestoneId}/submit`).send({ note: '第一版' });
+      const msSub1At = msSub1.body.milestone.submittedAt as string;
+      expect(
+        (await vapi.post(`/api/verifier/milestones/${milestoneId}/reject`).send({ reason: '补充' })).status,
+      ).toBe(200);
+      // Rejected milestone cannot be approved directly
+      expect(
+        (
+          await vapi.post(`/api/verifier/milestones/${milestoneId}/approve`).send({
+            evidenceType: 'git',
+            evidenceSummary: '已驳回不能直接通过',
+          })
+        ).status,
+      ).toBe(409);
+      const msSub2 = await player.post(`/api/milestones/${milestoneId}/submit`).send({ note: '第二版' });
+      expect(msSub2.body.milestone.submittedAt).not.toBe(msSub1At);
+      const staleMsApprove = await vapi.post(`/api/verifier/milestones/${milestoneId}/approve`).send({
+        evidenceType: 'git',
+        evidenceSummary: '旧版本裁决',
+        expectedSubmittedAt: msSub1At,
+      });
+      expect(staleMsApprove.status).toBe(409);
+      expect(staleMsApprove.body.error).toBe('STALE_SUBMISSION');
+
+      // Weight log non-pending and stale expectedCreatedAt blocked
+      const w1 = await player
+        .post('/api/goals/goal-weight-demo/weight')
+        .send({ weightKg: 74.1, photoBase64: photoDataUrl(pngBuffer(952)) });
+      const w1Id = w1.body.weightLog.id as string;
+      const w1CreatedAt = w1.body.weightLog.createdAt as string;
+      const w2 = await player
+        .post('/api/goals/goal-weight-demo/weight')
+        .send({ weightKg: 74.0, photoBase64: photoDataUrl(pngBuffer(953)) });
+      expect(w2.body.weightLog.id).toBe(w1Id);
+      expect(w2.body.weightLog.createdAt).not.toBe(w1CreatedAt);
+      const staleWeightApprove = await vapi.post(`/api/verifier/weight-logs/${w1Id}/approve`).send({
+        verifiedWeightKg: 74.1,
+        expectedCreatedAt: w1CreatedAt,
+      });
+      expect(staleWeightApprove.status).toBe(409);
+      expect(staleWeightApprove.body.error).toBe('STALE_SUBMISSION');
+      const freshWeightReject = await vapi.post(`/api/verifier/weight-logs/${w1Id}/reject`).send({
+        reason: '照片模糊',
+        expectedCreatedAt: w2.body.weightLog.createdAt,
+      });
+      expect(freshWeightReject.status).toBe(200);
+      // Already rejected weight log cannot be approved
+      expect(
+        (await vapi.post(`/api/verifier/weight-logs/${w1Id}/approve`).send({ verifiedWeightKg: 74.0 })).status,
+      ).toBe(409);
+
+      // Legacy credential-bearing evidence_url (including second '?' in query/fragment) is sanitized
+      memCtx.db
+        .prepare("UPDATE focus_tasks SET evidence_url = 'https://example.com/doc?access_token=dummy&next=/view?page=2' WHERE id = ?")
+        .run(taskId);
+      memCtx.db
+        .prepare("UPDATE milestones SET evidence_url = 'https://example.com/doc#access_token=dummy&next=/view?page=2' WHERE id = ?")
+        .run(milestoneId);
+      const pending = await vapi.get('/api/verifier/pending');
+      expect(pending.status).toBe(200);
+      const pendingTask = (pending.body.pendingFocusTasks as FocusTask[]).find((t) => t.id === taskId)!;
+      const pendingMs = (pending.body.pendingMilestones as Milestone[]).find((m) => m.id === milestoneId)!;
+      expect(pendingTask.evidenceUrl).toBe('');
+      expect(pendingMs.evidenceUrl).toBe('');
+    } finally {
+      memCtx.db.close();
+    }
+
+    // 2. Disk-backed DB: replacing an evidence photo unlinks the superseded file
+    const diskCtx = createDiskEvidenceContext();
+    try {
+      const vapi = verifierApi(diskCtx);
+      const playerCookie = await login(diskCtx);
+      const player = authed(diskCtx, playerCookie);
+      const synced = await vapi.post('/api/verifier/sync-projects').send({
+        projects: [],
+        focusTasks: [
+          { externalId: 'task-orphan', title: '替换截图任务', priorityScore: 70, baseRewardAmount: 20 },
+        ],
+      });
+      const taskId = (synced.body.bootstrap.focusTasks as FocusTask[]).find(
+        (t) => t.externalId === 'task-orphan',
+      )!.id;
+      await player
+        .post(`/api/focus-tasks/${taskId}/submit`)
+        .send({ photoBase64: photoDataUrl(pngBuffer(961)) });
+      const firstPath = (
+        diskCtx.db.prepare('SELECT evidence_photo_path FROM focus_tasks WHERE id = ?').get(taskId) as {
+          evidence_photo_path: string;
+        }
+      ).evidence_photo_path;
+      expect(fs.existsSync(firstPath)).toBe(true);
+
+      await player.post(`/api/focus-tasks/${taskId}/withdraw`).send({});
+      await player
+        .post(`/api/focus-tasks/${taskId}/submit`)
+        .send({ photoBase64: photoDataUrl(pngBuffer(962)) });
+      const secondPath = (
+        diskCtx.db.prepare('SELECT evidence_photo_path FROM focus_tasks WHERE id = ?').get(taskId) as {
+          evidence_photo_path: string;
+        }
+      ).evidence_photo_path;
+      expect(secondPath).not.toBe(firstPath);
+      expect(fs.existsSync(secondPath)).toBe(true);
+      expect(fs.existsSync(firstPath)).toBe(false);
+    } finally {
+      diskCtx.db.close();
+      fs.rmSync(diskCtx.tempDir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('v2 monthly base budget cap and revenue', () => {
   it('caps base cash at 1000 CNY, converts overflow into shards without value loss, and lets revenue bypass the cap', async () => {
     const vctx = createTestContext({ verifierApiKey: VERIFIER_KEY });
@@ -2173,7 +2633,7 @@ describe('v2 weight photo verification', () => {
       expect(fakeGif.status).toBe(400);
       expect(fakeGif.body.error).toBe('INVALID_PHOTO');
 
-      const huge = Buffer.alloc(5 * 1024 * 1024 + 1);
+      const huge = Buffer.alloc(6 * 1024 * 1024 + 1);
       huge[0] = 0xff;
       huge[1] = 0xd8;
       huge[2] = 0xff;
