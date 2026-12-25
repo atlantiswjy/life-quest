@@ -5,7 +5,7 @@ import {
   readQueue,
   subscribeOfflineQueue,
 } from "./offlineQueue";
-import { useApp, useTheme } from "./store";
+import { useApp, useNow, useTheme } from "./store";
 import { LoginView } from "./components/LoginView";
 import { GoalsTab } from "./components/GoalsTab";
 import { SettingsDrawer } from "./components/SettingsDrawer";
@@ -45,6 +45,7 @@ function isTypingTarget(target: EventTarget | null) {
 export default function App() {
   const { auth, data, loaded, bootError, clearBootError, refresh, setBootstrap } = useApp();
   const { mode, resolved, setMode } = useTheme();
+  const now = useNow(60000);
   const [tab, setTab] = useState<Tab>("today");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [quickWishOpen, setQuickWishOpen] = useState(false);
@@ -96,9 +97,15 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [settingsOpen, quickWishOpen]);
 
-  const activeFocusCount = data.focusTasks.filter(
-    (task) => task.status === "active" || task.status === "pending_review",
-  ).length;
+  const activeFocusCount = data.focusTasks.filter((task) => {
+    if (task.status !== "active" && task.status !== "pending_review") return false;
+    if (task.ownerType === "agent") return false;
+    if (task.snoozedUntil) {
+      const until = Date.parse(task.snoozedUntil);
+      if (Number.isFinite(until) && until > now) return false;
+    }
+    return true;
+  }).length;
   const readyWishCount = data.wishes.filter(
     (wish) => wish.status === "pending" && new Date(wish.coolingUntil).getTime() <= Date.now(),
   ).length;

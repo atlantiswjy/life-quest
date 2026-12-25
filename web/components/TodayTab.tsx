@@ -51,6 +51,9 @@ const SCENE_OPTIONS: Array<{ id: SceneFilter; label: string }> = [
   { id: "life", label: "生活健身" },
 ];
 
+const FOCUS_DISMISS_REASONS = ["已弃用项目", "已改方向", "无需再做"];
+const PROJECT_DISMISS_REASONS = ["项目已弃用", "暂不推进", "已换方向"];
+
 const NEW_ACTION_PROMPT = "我想新增一个日常行动：【填内容】，帮我定具体步骤、过关标准和奖励额度";
 
 /** `any` (and a missing tag) belong to both scenes. */
@@ -131,7 +134,7 @@ export function TodayTab() {
   const monthlyBudget = stats.monthlyBudget;
   const freezeActive = stats.redemptionFreezeUntil ? Date.parse(stats.redemptionFreezeUntil) > now : false;
 
-  const { focusTasks, snoozedTasks, hasFocusTasks } = useMemo(() => {
+  const { focusTasks, snoozedTasks, dismissedTasks, hasFocusTasks } = useMemo(() => {
     const live = data.focusTasks.filter((task) => task.status === "active" || task.status === "pending_review");
     const snoozed = live
       .filter((task) => isSnoozed(task, now))
@@ -146,10 +149,18 @@ export function TodayTab() {
         if (a.isUrgent !== b.isUrgent) return a.isUrgent ? -1 : 1;
         return b.priorityScore - a.priorityScore;
       });
+    const activeOnly = active.filter((task) => task.status === "active").slice(0, 3);
+    const pendingOnly = active.filter((task) => task.status === "pending_review");
+    const dismissed = data.focusTasks
+      .filter((task) => task.status === "dismissed")
+      .filter((task) => task.ownerType !== "agent")
+      .filter((task) => matchesScene(task.spec?.contextTag, scene))
+      .sort((a, b) => Date.parse(b.dismissedAt ?? b.updatedAt ?? "") - Date.parse(a.dismissedAt ?? a.updatedAt ?? ""));
     return {
-      focusTasks: active.slice(0, 3),
+      focusTasks: [...activeOnly, ...pendingOnly],
       snoozedTasks: snoozed,
-      hasFocusTasks: live.some((task) => task.ownerType !== "agent"),
+      dismissedTasks: dismissed,
+      hasFocusTasks: live.some((task) => task.ownerType !== "agent") || dismissed.length > 0,
     };
   }, [data.focusTasks, now, scene]);
 
@@ -386,7 +397,9 @@ export function TodayTab() {
         </div>
       )}
 
-      {hasFocusTasks && <FocusTaskList tasks={focusTasks} snoozedTasks={snoozedTasks} />}
+      {hasFocusTasks && (
+        <FocusTaskList tasks={focusTasks} snoozedTasks={snoozedTasks} dismissedTasks={dismissedTasks} />
+      )}
 
       {weightGoal && (
         <div className="lg:hidden">
@@ -687,7 +700,15 @@ function WeeklyRhythmCard() {
   );
 }
 
-function FocusTaskList({ tasks, snoozedTasks }: { tasks: FocusTask[]; snoozedTasks: FocusTask[] }) {
+function FocusTaskList({
+  tasks,
+  snoozedTasks,
+  dismissedTasks,
+}: {
+  tasks: FocusTask[];
+  snoozedTasks: FocusTask[];
+  dismissedTasks: FocusTask[];
+}) {
   const { setBootstrap, toast, notifyError } = useApp();
   const [openId, setOpenId] = useState<string | null>(null);
   const [note, setNote] = useState("");
@@ -696,6 +717,9 @@ function FocusTaskList({ tasks, snoozedTasks }: { tasks: FocusTask[]; snoozedTas
   const [stepBusyId, setStepBusyId] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [showSnoozed, setShowSnoozed] = useState(false);
+  const [showDismissed, setShowDismissed] = useState(false);
+  const [dismissFor, setDismissFor] = useState<string | null>(null);
+  const [dismissReason, setDismissReason] = useState("");
 
   const submit = async (task: FocusTask) => {
     if (busyId) return;
@@ -724,7 +748,6 @@ function FocusTaskList({ tasks, snoozedTasks }: { tasks: FocusTask[]; snoozedTas
     try {
       const result = await rest.saveFocusTaskSteps(task.id, next);
       setBootstrap(result.bootstrap);
-      if (openId === task.id) setNote(checkedStepNote(task.spec ?? {}, next));
     } catch (error) {
       notifyError(error);
     } finally {
@@ -751,6 +774,71 @@ function FocusTaskList({ tasks, snoozedTasks }: { tasks: FocusTask[]; snoozedTas
     setBusyId(task.id);
     try {
       const result = await rest.unsnoozeFocusTask(task.id);
+      setBootstrap(result.bootstrap);
+      toast({ kind: "info", title: "已恢复", detail: task.title });
+    } catch (error) {
+      notifyError(error);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const withdraw = async (task: FocusTask) => {
+    if (busyId) return;
+    setBusyId(task.id);
+    try {
+      const result = await rest.withdrawFocusTask(task.id);
+      setBootstrap(result.bootstrap);
+      setDismissFor(null);
+      setDismissReason("");
+      setOpenId(task.id);
+      setNote(result.focusTask.submissionNote ?? "");
+      setEvidenceUrl(result.focusTask.evidenceUrl ?? "");
+      toast({ kind: "info", title: "已撤回，可修改后重新提交", detail: task.title });
+    } catch (error) {
+      notifyError(error);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const toggleDismiss = (task: FocusTask) => {
+    if (dismissFor === task.id) {
+      setDismissFor(null);
+      setDismissReason("");
+      return;
+    }
+    setDismissFor(task.id);
+    setDismissReason("");
+  };
+
+  const dismiss = async (task: FocusTask) => {
+    if (busyId) return;
+    setBusyId(task.id);
+    try {
+      const reason = dismissReason.trim();
+      const result = await rest.dismissFocusTask(task.id, reason ? { reason } : {});
+      setBootstrap(result.bootstrap);
+      setDismissFor(null);
+      setDismissReason("");
+      if (openId === task.id) {
+        setOpenId(null);
+        setNote("");
+        setEvidenceUrl("");
+      }
+      toast({ kind: "info", title: "已标记弃用，不会再提醒（后台将同步关闭看板对应事项）", detail: task.title });
+    } catch (error) {
+      notifyError(error);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const restore = async (task: FocusTask) => {
+    if (busyId) return;
+    setBusyId(task.id);
+    try {
+      const result = await rest.restoreFocusTask(task.id);
       setBootstrap(result.bootstrap);
       toast({ kind: "info", title: "已恢复", detail: task.title });
     } catch (error) {
@@ -834,42 +922,136 @@ function FocusTaskList({ tasks, snoozedTasks }: { tasks: FocusTask[]; snoozedTas
   );
 
   const openSubmit = (task: FocusTask, open: boolean) => {
-    setOpenId(open ? null : task.id);
-    setNote(checkedStepNote(task.spec ?? {}, task.completedStepIndexes ?? []));
-    setEvidenceUrl("");
+    if (open) {
+      setOpenId(null);
+      setNote("");
+      setEvidenceUrl("");
+      return;
+    }
+    setOpenId(task.id);
+    setNote(task.submissionNote ?? "");
+    setEvidenceUrl(task.evidenceUrl ?? "");
   };
 
-  const renderSubmitForm = (task: FocusTask) => (
-    <div className="mt-3 space-y-2 border-t border-stone-100 pt-3 dark:border-slate-700/60">
-      <input
-        value={note}
-        onChange={(event) => setNote(event.target.value)}
-        placeholder={task.spec?.proofHint || "简述完成情况（可选）"}
-        className="input py-2 text-sm"
-        aria-label="验收说明"
-      />
-      <input
-        value={evidenceUrl}
-        onChange={(event) => setEvidenceUrl(event.target.value)}
-        placeholder="成果链接（可选）"
-        className="input py-2 text-sm"
-        aria-label="成果链接"
-      />
-      <div className="flex gap-2">
-        <button type="button" className="btn-soft flex-1" onClick={() => setOpenId(null)} disabled={busyId === task.id}>
-          收起
-        </button>
-        <button type="button" className="btn-emerald flex-1" onClick={() => void submit(task)} disabled={busyId === task.id}>
-          {busyId === task.id ? "提交中…" : "确认提交"}
-        </button>
+  const renderSubmitForm = (task: FocusTask) => {
+    const steps = task.spec?.steps ?? [];
+    const checkedCount = (task.completedStepIndexes ?? []).filter((index) => index >= 0 && index < steps.length).length;
+    return (
+      <div className="mt-3 space-y-2 border-t border-stone-100 pt-3 dark:border-slate-700/60">
+        {steps.length > 0 && (
+          <p className="text-[11px] font-medium text-stone-400 dark:text-slate-500">
+            已勾选 {checkedCount}/{steps.length} 步
+          </p>
+        )}
+        <input
+          value={note}
+          onChange={(event) => setNote(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+              event.preventDefault();
+              void submit(task);
+            }
+          }}
+          placeholder="简短写一句你实际完成了什么、或现在推进到了哪一步（可选）"
+          className="input py-2 text-sm"
+          aria-label="验收说明"
+        />
+        <input
+          value={evidenceUrl}
+          onChange={(event) => setEvidenceUrl(event.target.value)}
+          placeholder="成果链接（可选）"
+          className="input py-2 text-sm"
+          aria-label="成果链接"
+        />
+        <div className="flex gap-2">
+          <button type="button" className="btn-soft flex-1" onClick={() => setOpenId(null)} disabled={busyId === task.id}>
+            收起
+          </button>
+          <button type="button" className="btn-emerald flex-1" onClick={() => void submit(task)} disabled={busyId === task.id}>
+            {busyId === task.id ? "提交中…" : "确认提交"}
+          </button>
+        </div>
       </div>
-    </div>
-  );
+    );
+  };
+
+  const renderDismissBar = (task: FocusTask) => {
+    if (dismissFor !== task.id) return null;
+    const busy = busyId === task.id;
+    const close = () => {
+      setDismissFor(null);
+      setDismissReason("");
+    };
+    return (
+      <div className="mt-2.5 space-y-2 rounded-2xl bg-stone-50 px-3 py-2.5 dark:bg-slate-900/50">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {FOCUS_DISMISS_REASONS.map((reason) => (
+            <button
+              key={reason}
+              type="button"
+              onClick={() => setDismissReason(reason)}
+              className={cn(
+                "press rounded-full px-2.5 py-1 text-xs font-semibold transition-colors",
+                dismissReason === reason
+                  ? "bg-stone-900 text-white dark:bg-white dark:text-slate-900"
+                  : "bg-white text-stone-500 hover:bg-stone-100 dark:bg-slate-700/70 dark:text-slate-300 dark:hover:bg-slate-700",
+              )}
+            >
+              {reason}
+            </button>
+          ))}
+        </div>
+        <input
+          value={dismissReason}
+          onChange={(event) => setDismissReason(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+              event.preventDefault();
+              void dismiss(task);
+            } else if (event.key === "Escape") {
+              event.preventDefault();
+              close();
+            }
+          }}
+          placeholder="或写一句原因（可选）"
+          aria-label="弃用原因"
+          className="input w-full py-1.5 text-xs"
+        />
+        <div className="flex items-center justify-end gap-2">
+          <button
+            type="button"
+            onClick={close}
+            disabled={busy}
+            className="press rounded-xl px-2.5 py-1 text-xs font-semibold text-stone-400 hover:text-stone-700 disabled:opacity-50 dark:text-slate-500 dark:hover:text-slate-200"
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            onClick={() => void dismiss(task)}
+            disabled={busy}
+            className="press rounded-xl bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-600 hover:bg-rose-100 disabled:opacity-50 dark:bg-rose-500/15 dark:text-rose-300 dark:hover:bg-rose-500/25"
+          >
+            {busy ? "处理中…" : "确认弃用"}
+          </button>
+        </div>
+      </div>
+    );
+  };
 
   const renderFooter = (task: FocusTask, pending: boolean) => (
     <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
       <div className="flex flex-wrap items-center gap-3">
-        {!pending && (
+        {pending ? (
+          <button
+            type="button"
+            onClick={() => void withdraw(task)}
+            disabled={busyId === task.id}
+            className="press text-xs font-semibold text-amber-600 hover:text-amber-700 disabled:opacity-50 dark:text-amber-300 dark:hover:text-amber-200"
+          >
+            撤回修改
+          </button>
+        ) : (
           <button
             type="button"
             onClick={() => void snooze(task)}
@@ -879,13 +1061,21 @@ function FocusTaskList({ tasks, snoozedTasks }: { tasks: FocusTask[]; snoozedTas
             暂缓今天
           </button>
         )}
+        <button
+          type="button"
+          onClick={() => toggleDismiss(task)}
+          disabled={busyId === task.id}
+          className="press text-xs font-semibold text-stone-400 hover:text-stone-700 disabled:opacity-50 dark:text-slate-500 dark:hover:text-slate-200"
+        >
+          不做了 / 弃用
+        </button>
         <CopyPromptButton
           compact
           text={`关于「${task.title}」${task.spec?.sourceRef ? `（${task.spec.sourceRef}）` : ""}，我想调整步骤/范围：`}
           label="发给我调整"
         />
       </div>
-      {task.snoozeCount >= 3 && (
+      {!pending && task.snoozeCount >= 3 && (
         <span className="text-[11px] font-medium text-amber-600 dark:text-amber-300">
           已连续暂缓多次，建议点右侧发给我重新评估或拆小
         </span>
@@ -929,7 +1119,7 @@ function FocusTaskList({ tasks, snoozedTasks }: { tasks: FocusTask[]; snoozedTas
                     <span className="chip bg-amber-100 text-amber-800 dark:bg-amber-400/20 dark:text-amber-200">优先推荐</span>
                   )}
                   {pending && (
-                    <span className="chip bg-amber-50 text-amber-700 dark:bg-amber-400/15 dark:text-amber-300">待验收</span>
+                    <span className="chip bg-amber-50 text-amber-700 dark:bg-amber-400/15 dark:text-amber-300">等待核验</span>
                   )}
                 </div>
                 <p className="mt-1.5 text-base font-bold leading-snug">{primary.title}</p>
@@ -959,6 +1149,7 @@ function FocusTaskList({ tasks, snoozedTasks }: { tasks: FocusTask[]; snoozedTas
               )}
             </div>
             {open && renderSubmitForm(primary)}
+            {renderDismissBar(primary)}
             {renderFooter(primary, pending)}
           </div>
         );
@@ -990,7 +1181,7 @@ function FocusTaskList({ tasks, snoozedTasks }: { tasks: FocusTask[]; snoozedTas
                 )}
               </div>
               {pending ? (
-                <span className="chip shrink-0 bg-amber-50 text-amber-700 dark:bg-amber-400/15 dark:text-amber-300">待验收</span>
+                <span className="chip shrink-0 bg-amber-50 text-amber-700 dark:bg-amber-400/15 dark:text-amber-300">等待核验</span>
               ) : (
                 <button
                   type="button"
@@ -1015,6 +1206,7 @@ function FocusTaskList({ tasks, snoozedTasks }: { tasks: FocusTask[]; snoozedTas
               </>
             )}
             {open && renderSubmitForm(task)}
+            {renderDismissBar(task)}
             {renderFooter(task, pending)}
           </div>
         );
@@ -1045,6 +1237,45 @@ function FocusTaskList({ tasks, snoozedTasks }: { tasks: FocusTask[]; snoozedTas
                   <button
                     type="button"
                     onClick={() => void unsnooze(task)}
+                    disabled={busyId === task.id}
+                    className="press shrink-0 rounded-xl border border-stone-200 px-2.5 py-1 text-xs font-semibold text-stone-500 hover:bg-stone-100 disabled:opacity-50 dark:border-slate-600 dark:text-slate-300 dark:hover:bg-slate-700/70"
+                  >
+                    恢复
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+
+      {dismissedTasks.length > 0 && (
+        <div>
+          <button
+            type="button"
+            onClick={() => setShowDismissed((current) => !current)}
+            className="px-1 text-xs font-semibold text-stone-400 hover:text-stone-700 dark:text-slate-500 dark:hover:text-slate-200"
+          >
+            已弃用 {dismissedTasks.length} 项（可查看或恢复）
+          </button>
+          {showDismissed && (
+            <ul className="mt-2 space-y-1.5">
+              {dismissedTasks.map((task) => (
+                <li
+                  key={task.id}
+                  className="flex items-center justify-between gap-3 rounded-2xl bg-stone-100/70 px-3 py-2 dark:bg-slate-800/60"
+                >
+                  <div className="min-w-0">
+                    <p className="truncate text-xs font-semibold text-stone-500 dark:text-slate-400">{task.title}</p>
+                    {task.dismissReason && (
+                      <p className="mt-0.5 truncate text-[11px] text-stone-400 dark:text-slate-500">
+                        原因：{task.dismissReason}
+                      </p>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void restore(task)}
                     disabled={busyId === task.id}
                     className="press shrink-0 rounded-xl border border-stone-200 px-2.5 py-1 text-xs font-semibold text-stone-500 hover:bg-stone-100 disabled:opacity-50 dark:border-slate-600 dark:text-slate-300 dark:hover:bg-slate-700/70"
                   >
@@ -1167,17 +1398,65 @@ function RecoveryCard() {
 type RadarFilter = "all" | RadarHealth;
 
 function ProjectRadar({ projects, syncStale }: { projects: RadarProject[]; syncStale: boolean }) {
+  const { setBootstrap, toast, notifyError } = useApp();
   const [open, setOpen] = useState(
     () => typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(min-width: 1024px)").matches,
   );
   const [filter, setFilter] = useState<RadarFilter>("all");
+  const [dismissFor, setDismissFor] = useState<string | null>(null);
+  const [dismissReason, setDismissReason] = useState("");
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [showDismissed, setShowDismissed] = useState(false);
+  const activeProjects = useMemo(() => projects.filter((project) => !project.playerDismissed), [projects]);
+  const dismissedProjects = useMemo(() => projects.filter((project) => project.playerDismissed), [projects]);
   if (projects.length === 0) return null;
-  const quietCount = projects.filter((project) => project.health === "quiet").length;
+  const quietCount = activeProjects.filter((project) => project.health === "quiet").length;
   const counts: Record<RadarFilter, number> = {
-    all: projects.length,
-    attention: projects.filter((project) => project.health === "attention").length,
-    fresh: projects.filter((project) => project.health === "fresh").length,
+    all: activeProjects.length,
+    attention: activeProjects.filter((project) => project.health === "attention").length,
+    fresh: activeProjects.filter((project) => project.health === "fresh").length,
     quiet: quietCount,
+  };
+
+  const toggleDismiss = (project: RadarProject) => {
+    if (dismissFor === project.id) {
+      setDismissFor(null);
+      setDismissReason("");
+      return;
+    }
+    setDismissFor(project.id);
+    setDismissReason("");
+  };
+
+  const dismiss = async (project: RadarProject) => {
+    if (busyId) return;
+    setBusyId(project.id);
+    try {
+      const reason = dismissReason.trim();
+      const result = await rest.dismissRadarProject(project.id, reason ? { reason } : {});
+      setBootstrap(result.bootstrap);
+      setDismissFor(null);
+      setDismissReason("");
+      toast({ kind: "info", title: "已弃用该项目，不会再提醒", detail: project.title });
+    } catch (error) {
+      notifyError(error);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const restore = async (project: RadarProject) => {
+    if (busyId) return;
+    setBusyId(project.id);
+    try {
+      const result = await rest.restoreRadarProject(project.id);
+      setBootstrap(result.bootstrap);
+      toast({ kind: "info", title: "已恢复项目", detail: project.title });
+    } catch (error) {
+      notifyError(error);
+    } finally {
+      setBusyId(null);
+    }
   };
   const filterOptions: Array<{ id: RadarFilter; label: string }> = [
     { id: "all", label: "全部" },
@@ -1196,7 +1475,7 @@ function ProjectRadar({ projects, syncStale }: { projects: RadarProject[]; syncS
       >
         <span className="flex min-w-0 flex-wrap items-center gap-2">
           <Radar size={16} aria-hidden />
-          项目雷达 · 共 {projects.length} 个项目（{quietCount} 个近期静默）
+          项目雷达 · 共 {activeProjects.length} 个项目（{quietCount} 个近期静默）
           {syncStale && (
             <span className="flex items-center gap-1.5 text-xs font-medium text-amber-600 dark:text-amber-300">
               <span className="size-1.5 rounded-full bg-amber-500" aria-hidden />
@@ -1227,7 +1506,7 @@ function ProjectRadar({ projects, syncStale }: { projects: RadarProject[]; syncS
           </div>
           <div className="desktop-scroll mt-3 space-y-3 lg:max-h-[460px] lg:overflow-y-auto lg:pr-1">
             {visibleGroups.map((group) => {
-              const items = projects.filter((project) => project.health === group.health);
+              const items = activeProjects.filter((project) => project.health === group.health);
               if (items.length === 0) return null;
               return (
                 <div key={group.health}>
@@ -1241,11 +1520,85 @@ function ProjectRadar({ projects, syncStale }: { projects: RadarProject[]; syncS
                         key={project.id}
                         className="rounded-2xl bg-stone-100/70 px-3 py-2 dark:bg-slate-800/60"
                       >
-                        <p className="truncate text-sm font-semibold">{project.title}</p>
-                        <p className="tnum mt-0.5 text-xs text-stone-400 dark:text-slate-500">
-                          {project.daysSinceActivity} 天未动
-                          {project.nextAction ? ` · 下一步：${project.nextAction}` : ""}
-                        </p>
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-sm font-semibold">{project.title}</p>
+                            <p className="tnum mt-0.5 text-xs text-stone-400 dark:text-slate-500">
+                              {project.daysSinceActivity} 天未动
+                              {project.nextAction ? ` · 下一步：${project.nextAction}` : ""}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => toggleDismiss(project)}
+                            disabled={busyId === project.id}
+                            className="press shrink-0 text-[11px] font-semibold text-stone-400 hover:text-stone-700 disabled:opacity-50 dark:text-slate-500 dark:hover:text-slate-200"
+                          >
+                            弃用
+                          </button>
+                        </div>
+                        {dismissFor === project.id && (
+                          <div className="mt-2 space-y-2 rounded-xl bg-white/80 px-2.5 py-2 dark:bg-slate-900/50">
+                            <p className="text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                              将同时隐藏该项目下的待办并同步暂停看板
+                            </p>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {PROJECT_DISMISS_REASONS.map((reason) => (
+                                <button
+                                  key={reason}
+                                  type="button"
+                                  onClick={() => setDismissReason(reason)}
+                                  className={cn(
+                                    "press rounded-full px-2.5 py-1 text-[11px] font-semibold transition-colors",
+                                    dismissReason === reason
+                                      ? "bg-stone-900 text-white dark:bg-white dark:text-slate-900"
+                                      : "bg-stone-100 text-stone-500 hover:bg-stone-200 dark:bg-slate-700/70 dark:text-slate-300 dark:hover:bg-slate-700",
+                                  )}
+                                >
+                                  {reason}
+                                </button>
+                              ))}
+                            </div>
+                            <input
+                              value={dismissReason}
+                              onChange={(event) => setDismissReason(event.target.value)}
+                              onKeyDown={(event) => {
+                                if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                                  event.preventDefault();
+                                  void dismiss(project);
+                                } else if (event.key === "Escape") {
+                                  event.preventDefault();
+                                  setDismissFor(null);
+                                  setDismissReason("");
+                                }
+                              }}
+                              placeholder="或写一句原因（可选）"
+                              aria-label="弃用项目原因"
+                              className="input w-full py-1.5 text-xs"
+                            />
+                            <div className="flex items-center justify-end gap-2">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setDismissFor(null);
+                                  setDismissReason("");
+                                }}
+                                disabled={busyId === project.id}
+                                className="press rounded-xl px-2.5 py-1 text-[11px] font-semibold text-stone-400 hover:text-stone-700 disabled:opacity-50 dark:text-slate-500 dark:hover:text-slate-200"
+                              >
+                                取消
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void dismiss(project)}
+                                disabled={busyId === project.id}
+                                className="press rounded-xl bg-rose-50 px-2.5 py-1 text-[11px] font-semibold text-rose-600 hover:bg-rose-100 disabled:opacity-50 dark:bg-rose-500/15 dark:text-rose-300 dark:hover:bg-rose-500/25"
+                              >
+                                {busyId === project.id ? "处理中…" : "确认弃用"}
+                              </button>
+                            </div>
+                          </div>
+                        )}
                         {((project.agentTaskCount ?? 0) > 0 || (project.needsClarificationCount ?? 0) > 0) && (
                           <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
                             {(project.agentTaskCount ?? 0) > 0 && (
@@ -1276,6 +1629,46 @@ function ProjectRadar({ projects, syncStale }: { projects: RadarProject[]; syncS
               );
             })}
           </div>
+          {dismissedProjects.length > 0 && (
+            <div className="mt-3 border-t border-stone-100 pt-2 dark:border-slate-700/60">
+              <button
+                type="button"
+                onClick={() => setShowDismissed((current) => !current)}
+                aria-expanded={showDismissed}
+                className="flex w-full items-center justify-between rounded-2xl py-1 text-xs font-semibold text-stone-400 hover:text-stone-700 dark:text-slate-500 dark:hover:text-slate-200"
+              >
+                <span>已弃用项目 · {dismissedProjects.length}</span>
+                {showDismissed ? <ChevronUp size={13} aria-hidden /> : <ChevronDown size={13} aria-hidden />}
+              </button>
+              {showDismissed && (
+                <ul className="mt-1.5 space-y-1">
+                  {dismissedProjects.map((project) => (
+                    <li
+                      key={project.id}
+                      className="flex items-center justify-between gap-3 rounded-2xl bg-stone-100/70 px-3 py-2 dark:bg-slate-800/60"
+                    >
+                      <div className="min-w-0">
+                        <p className="truncate text-xs font-semibold text-stone-500 dark:text-slate-400">{project.title}</p>
+                        {project.dismissReason && (
+                          <p className="mt-0.5 truncate text-[11px] text-stone-400 dark:text-slate-500">
+                            原因：{project.dismissReason}
+                          </p>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void restore(project)}
+                        disabled={busyId === project.id}
+                        className="press shrink-0 rounded-xl border border-stone-200 px-2.5 py-1 text-xs font-semibold text-stone-500 hover:bg-stone-100 disabled:opacity-50 dark:border-slate-600 dark:text-slate-300 dark:hover:bg-slate-700/70"
+                      >
+                        恢复
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
         </div>
       )}
     </section>

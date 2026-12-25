@@ -173,7 +173,10 @@ CREATE TABLE IF NOT EXISTS focus_tasks (
   step_progress_json TEXT NOT NULL DEFAULT '[]',
   snoozed_until TEXT,
   snooze_count INTEGER NOT NULL DEFAULT 0,
-  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'pending_review', 'completed', 'archived')),
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'pending_review', 'completed', 'archived', 'dismissed')),
+  dismissed_at TEXT,
+  dismiss_reason TEXT NOT NULL DEFAULT '',
+  dismiss_synced_at TEXT,
   submitted_at TEXT,
   submission_note TEXT NOT NULL DEFAULT '',
   evidence_url TEXT NOT NULL DEFAULT '',
@@ -198,6 +201,10 @@ CREATE TABLE IF NOT EXISTS radar_projects (
   agent_task_count INTEGER NOT NULL DEFAULT 0,
   human_task_count INTEGER NOT NULL DEFAULT 0,
   needs_clarification_count INTEGER NOT NULL DEFAULT 0,
+  player_dismissed INTEGER NOT NULL DEFAULT 0,
+  dismissed_at TEXT,
+  dismiss_reason TEXT NOT NULL DEFAULT '',
+  dismiss_synced_at TEXT,
   updated_at TEXT NOT NULL
 );
 
@@ -260,6 +267,56 @@ function ensureColumn(db: Db, table: string, column: string, definition: string)
   const columns = getTableColumns(db, table);
   if (columns.has(column)) return;
   db.exec(`ALTER TABLE ${table} ADD COLUMN ${definition}`);
+}
+
+function migrateFocusTaskStatuses(db: Db): void {
+  const row = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'focus_tasks'")
+    .get() as { sql: string | null } | undefined;
+  const sql = row?.sql ?? '';
+  const statusCheck = /CHECK\s*\(\s*status\s+IN\s*\(([^)]*)\)\s*\)/i.exec(sql);
+  if (!statusCheck || /'dismissed'/i.test(statusCheck[1])) return;
+
+  const tableNameMatch = /^(\s*CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?)(?:"focus_tasks"|\[focus_tasks\]|`focus_tasks`|focus_tasks)/i;
+  if (!tableNameMatch) return;
+
+  const rebuiltSql = sql
+    .replace(
+      tableNameMatch,
+      '$1focus_tasks_v41',
+    )
+    .replace(
+      statusCheck[0],
+      "CHECK (status IN ('active', 'pending_review', 'completed', 'archived', 'dismissed'))",
+    );
+  const indexRows = db
+    .prepare(
+      "SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'focus_tasks' AND sql IS NOT NULL",
+    )
+    .all() as Array<{ sql: string }>;
+
+  db.transaction(() => {
+    const oldColumns = (
+      db.prepare('PRAGMA table_info(focus_tasks)').all() as Array<{ name: string }>
+    ).map((column) => column.name);
+    db.exec('DROP TABLE IF EXISTS focus_tasks_v41');
+    db.exec(rebuiltSql);
+    const newColumns = new Set(
+      (
+        db.prepare('PRAGMA table_info(focus_tasks_v41)').all() as Array<{ name: string }>
+      ).map((column) => column.name),
+    );
+    const columns = oldColumns
+      .filter((name) => newColumns.has(name))
+      .map((name) => `"${name.replace(/"/g, '""')}"`)
+      .join(', ');
+    db.exec(`INSERT INTO focus_tasks_v41 (${columns}) SELECT ${columns} FROM focus_tasks`);
+    db.exec('DROP TABLE focus_tasks');
+    db.exec('ALTER TABLE focus_tasks_v41 RENAME TO focus_tasks');
+    for (const index of indexRows) {
+      db.exec(index.sql);
+    }
+  })();
 }
 
 function migrateLedgerTypes(db: Db): void {
@@ -369,6 +426,7 @@ function backfillLegacyLedgerRevenue(db: Db): void {
 
 export function migrate(db: Db): void {
   db.exec(SCHEMA_SQL);
+  migrateFocusTaskStatuses(db);
   ensureColumn(db, 'milestones', 'review_status', "review_status TEXT NOT NULL DEFAULT 'idle'");
   ensureColumn(db, 'milestones', 'submitted_at', 'submitted_at TEXT');
   ensureColumn(db, 'milestones', 'submission_note', "submission_note TEXT NOT NULL DEFAULT ''");
@@ -396,6 +454,10 @@ export function migrate(db: Db): void {
   ensureColumn(db, 'focus_tasks', 'step_progress_json', "step_progress_json TEXT NOT NULL DEFAULT '[]'");
   ensureColumn(db, 'focus_tasks', 'snoozed_until', 'snoozed_until TEXT');
   ensureColumn(db, 'focus_tasks', 'snooze_count', 'snooze_count INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(db, 'focus_tasks', 'dismissed_at', 'dismissed_at TEXT');
+  ensureColumn(db, 'focus_tasks', 'dismiss_reason', "dismiss_reason TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, 'focus_tasks', 'dismiss_synced_at', 'dismiss_synced_at TEXT');
+  ensureColumn(db, 'focus_tasks', 'player_restored', 'player_restored INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'radar_projects', 'agent_task_count', 'agent_task_count INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'radar_projects', 'human_task_count', 'human_task_count INTEGER NOT NULL DEFAULT 0');
   ensureColumn(
@@ -404,6 +466,10 @@ export function migrate(db: Db): void {
     'needs_clarification_count',
     'needs_clarification_count INTEGER NOT NULL DEFAULT 0',
   );
+  ensureColumn(db, 'radar_projects', 'player_dismissed', 'player_dismissed INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(db, 'radar_projects', 'dismissed_at', 'dismissed_at TEXT');
+  ensureColumn(db, 'radar_projects', 'dismiss_reason', "dismiss_reason TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, 'radar_projects', 'dismiss_synced_at', 'dismiss_synced_at TEXT');
   migrateLedgerTypes(db);
   migrateRevenueEventsSchema(db);
   backfillLegacyLedgerRevenue(db);

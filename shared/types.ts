@@ -179,7 +179,9 @@ export interface FocusTask {
   completedStepIndexes: number[];
   snoozedUntil: string | null;
   snoozeCount: number;
-  status: 'active' | 'pending_review' | 'completed' | 'archived';
+  status: 'active' | 'pending_review' | 'completed' | 'archived' | 'dismissed';
+  dismissedAt?: string | null;
+  dismissReason?: string;
   submittedAt: string | null;
   submissionNote: string;
   evidenceUrl: string;
@@ -204,6 +206,9 @@ export interface RadarProject {
   agentTaskCount?: number;
   humanTaskCount?: number;
   needsClarificationCount?: number;
+  playerDismissed?: boolean;
+  dismissedAt?: string | null;
+  dismissReason?: string;
   updatedAt: string;
 }
 

@@ -4741,3 +4741,963 @@ describe('v4 bootstrap statistics', () => {
     }
   });
 });
+
+describe('v4.1 dismissal tombstones and sync-back', () => {
+  it('migrates the v4 focus_tasks CHECK constraint to allow dismissed without losing rows or indexes', () => {
+    const db = new Database(':memory:');
+    try {
+      db.exec(`
+        CREATE TABLE buckets (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          icon TEXT NOT NULL DEFAULT 'wallet',
+          color TEXT NOT NULL DEFAULT 'amber',
+          balance INTEGER NOT NULL DEFAULT 0,
+          is_default INTEGER NOT NULL DEFAULT 0,
+          sort_order INTEGER NOT NULL DEFAULT 0,
+          archived INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL
+        );
+        CREATE TABLE focus_tasks (
+          id TEXT PRIMARY KEY,
+          external_id TEXT NOT NULL,
+          project_external_id TEXT,
+          project_title TEXT NOT NULL DEFAULT '',
+          title TEXT NOT NULL,
+          priority_score REAL NOT NULL DEFAULT 0,
+          is_urgent INTEGER NOT NULL DEFAULT 0,
+          due_at TEXT,
+          base_reward_amount INTEGER NOT NULL DEFAULT 0 CHECK (base_reward_amount >= 0),
+          starter_bonus_amount INTEGER NOT NULL DEFAULT 0 CHECK (starter_bonus_amount >= 0),
+          reward_shards INTEGER NOT NULL DEFAULT 0 CHECK (reward_shards >= 0),
+          bucket_id TEXT NOT NULL REFERENCES buckets(id),
+          source TEXT NOT NULL DEFAULT '',
+          reason TEXT NOT NULL DEFAULT '',
+          owner_type TEXT NOT NULL DEFAULT 'human',
+          readiness TEXT NOT NULL DEFAULT 'actionable',
+          spec_json TEXT NOT NULL DEFAULT '{}',
+          step_progress_json TEXT NOT NULL DEFAULT '[]',
+          snoozed_until TEXT,
+          snooze_count INTEGER NOT NULL DEFAULT 0,
+          status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'pending_review', 'completed', 'archived')),
+          submitted_at TEXT,
+          submission_note TEXT NOT NULL DEFAULT '',
+          evidence_url TEXT NOT NULL DEFAULT '',
+          review_note TEXT NOT NULL DEFAULT '',
+          completed_at TEXT,
+          updated_at TEXT NOT NULL
+        );
+        CREATE INDEX idx_focus_tasks_project ON focus_tasks (project_external_id);
+      `);
+      db.prepare(
+        "INSERT INTO buckets (id, name, created_at) VALUES ('general', '综合额度', '2026-01-01T00:00:00.000Z')",
+      ).run();
+      db.prepare(
+        `INSERT INTO focus_tasks (
+          id, external_id, project_external_id, project_title, title, priority_score, is_urgent, due_at,
+          base_reward_amount, starter_bonus_amount, reward_shards, bucket_id, source, reason, owner_type,
+          readiness, spec_json, step_progress_json, snoozed_until, snooze_count, status, submitted_at,
+          submission_note, evidence_url, review_note, completed_at, updated_at
+        ) VALUES (
+          'old-focus', 'old-ext', 'old-project', '旧项目', '旧重点', 10, 0, NULL,
+          20, 0, 1, 'general', 'legacy', '', 'human',
+          'actionable', '{}', '[]', NULL, 0, 'active', NULL,
+          '', '', '', NULL, '2026-01-01T00:00:00.000Z'
+        )`,
+      ).run();
+
+      migrate(db);
+      migrate(db);
+
+      const tableSql = (
+        db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'focus_tasks'").get() as {
+          sql: string;
+        }
+      ).sql;
+      expect(tableSql).toContain("'dismissed'");
+      const columns = (
+        db.prepare('PRAGMA table_info(focus_tasks)').all() as Array<{ name: string }>
+      ).map((column) => column.name);
+      expect(columns).toEqual(
+        expect.arrayContaining(['dismissed_at', 'dismiss_reason', 'dismiss_synced_at']),
+      );
+      expect(
+        db
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_focus_tasks_project'",
+          )
+          .get(),
+      ).toBeTruthy();
+      expect(db.prepare("SELECT * FROM focus_tasks WHERE id = 'old-focus'").get()).toMatchObject({
+        title: '旧重点',
+        base_reward_amount: 20,
+        status: 'active',
+        dismissed_at: null,
+        dismiss_reason: '',
+        dismiss_synced_at: null,
+      });
+
+      expect(() =>
+        db
+          .prepare(
+            "UPDATE focus_tasks SET status = 'dismissed', dismissed_at = ?, dismiss_reason = ? WHERE id = 'old-focus'",
+          )
+          .run('2026-03-02T04:00:00.000Z', '重复任务'),
+      ).not.toThrow();
+      expect(db.prepare("SELECT * FROM focus_tasks WHERE id = 'old-focus'").get()).toMatchObject({
+        status: 'dismissed',
+        dismissed_at: '2026-03-02T04:00:00.000Z',
+        dismiss_reason: '重复任务',
+      });
+      expect(() =>
+        db.prepare("UPDATE focus_tasks SET status = 'bogus' WHERE id = 'old-focus'").run(),
+      ).toThrow();
+    } finally {
+      db.close();
+    }
+  });
+
+  it('allows player focus task dismiss, restore, and withdraw in verifier mode with zero reward changes', async () => {
+    const vctx = createTestContext({ verifierApiKey: VERIFIER_KEY });
+    try {
+      const vapi = verifierApi(vctx);
+      const player = authed(vctx, await login(vctx));
+      const synced = await vapi.post('/api/verifier/sync-projects').send({
+        projects: [
+          {
+            externalId: 'p-focus',
+            title: '焦点项目',
+            category: 'dev',
+            status: 'active',
+            heartbeatDays: 7,
+            lastActivityAt: vctx.getNow().toISOString(),
+          },
+        ],
+        syncSource: 'v41-focus',
+        focusTasks: [
+          {
+            externalId: 't-active',
+            projectExternalId: 'p-focus',
+            projectTitle: '焦点项目',
+            title: '可撤回任务',
+            priorityScore: 80,
+            baseRewardAmount: 20,
+          },
+          {
+            externalId: 't-complete',
+            projectExternalId: 'p-focus',
+            projectTitle: '焦点项目',
+            title: '将完成任务',
+            priorityScore: 70,
+            baseRewardAmount: 20,
+          },
+        ],
+      });
+      expect(synced.status).toBe(200);
+      const tasks = synced.body.bootstrap.focusTasks as FocusTask[];
+      const activeTask = tasks.find((task) => task.externalId === 't-active')!;
+      const completedTask = tasks.find((task) => task.externalId === 't-complete')!;
+      const initialBootstrap = (await player.get('/api/bootstrap')).body as BootstrapResponse;
+      const initialBalance = initialBootstrap.stats.totalBalance;
+      const initialShards = initialBootstrap.stats.shardsBalance;
+
+      const tooLong = await player
+        .post(`/api/focus-tasks/${activeTask.id}/dismiss`)
+        .send({ reason: '长'.repeat(301) });
+      expect(tooLong.status).toBe(400);
+      expect(tooLong.body.error).toBe('VALIDATION_ERROR');
+
+      expect(
+        (
+          await player
+            .post(`/api/focus-tasks/${activeTask.id}/submit`)
+            .send({ note: '草稿说明', evidenceUrl: 'https://example.com/proof' })
+        ).status,
+      ).toBe(200);
+      const withdrawn = await player.post(`/api/focus-tasks/${activeTask.id}/withdraw`).send({});
+      expect(withdrawn.status).toBe(200);
+      expect(withdrawn.body.focusTask).toMatchObject({
+        status: 'active',
+        submittedAt: null,
+        submissionNote: '草稿说明',
+        evidenceUrl: 'https://example.com/proof',
+      });
+      const withdrawAgain = await player.post(`/api/focus-tasks/${activeTask.id}/withdraw`).send({});
+      expect(withdrawAgain.status).toBe(409);
+      expect(withdrawAgain.body.error).toBe('FOCUS_TASK_NOT_PENDING');
+      expect(withdrawn.body.bootstrap.stats.totalBalance).toBe(initialBalance);
+      expect(withdrawn.body.bootstrap.stats.shardsBalance).toBe(initialShards);
+
+      expect(
+        (await player.post(`/api/focus-tasks/${activeTask.id}/submit`).send({ note: '再次提交' })).status,
+      ).toBe(200);
+      const dismissed = await player
+        .post(`/api/focus-tasks/${activeTask.id}/dismiss`)
+        .send({ reason: '  重复任务  ' });
+      expect(dismissed.status).toBe(200);
+      expect(dismissed.body.focusTask).toMatchObject({
+        status: 'dismissed',
+        dismissedAt: vctx.getNow().toISOString(),
+        dismissReason: '重复任务',
+        submittedAt: null,
+        snoozedUntil: null,
+        submissionNote: '再次提交',
+      });
+      expect(dismissed.body.bootstrap.stats.totalBalance).toBe(initialBalance);
+      expect(dismissed.body.bootstrap.stats.shardsBalance).toBe(initialShards);
+      const dismissAgain = await player.post(`/api/focus-tasks/${activeTask.id}/dismiss`).send({});
+      expect(dismissAgain.status).toBe(409);
+      expect(dismissAgain.body.error).toBe('FOCUS_TASK_IMMUTABLE');
+
+      const restored = await player.post(`/api/focus-tasks/${activeTask.id}/restore`).send({});
+      expect(restored.status).toBe(200);
+      expect(restored.body.focusTask).toMatchObject({
+        status: 'active',
+        dismissedAt: null,
+        dismissReason: '',
+      });
+      expect(restored.body.bootstrap.stats.totalBalance).toBe(initialBalance);
+      expect(restored.body.bootstrap.stats.shardsBalance).toBe(initialShards);
+      const restoreAgain = await player.post(`/api/focus-tasks/${activeTask.id}/restore`).send({});
+      expect(restoreAgain.status).toBe(409);
+      expect(restoreAgain.body.error).toBe('FOCUS_TASK_NOT_DISMISSED');
+
+      expect(
+        (await player.post(`/api/focus-tasks/${completedTask.id}/submit`).send({ note: '完成' })).status,
+      ).toBe(200);
+      expect(
+        (
+          await vapi.post(`/api/verifier/focus-tasks/${completedTask.id}/approve`).send({
+            evidenceType: 'log',
+            evidenceSummary: 'verified',
+            splitRelease: false,
+          })
+        ).status,
+      ).toBe(200);
+      const completedDismiss = await player
+        .post(`/api/focus-tasks/${completedTask.id}/dismiss`)
+        .send({});
+      expect(completedDismiss.status).toBe(409);
+      expect(completedDismiss.body.error).toBe('FOCUS_TASK_IMMUTABLE');
+    } finally {
+      vctx.db.close();
+    }
+  });
+
+  it('cascades radar project dismissal to active and pending tasks and restores only the project', async () => {
+    const vctx = createTestContext({ verifierApiKey: VERIFIER_KEY });
+    try {
+      const vapi = verifierApi(vctx);
+      const player = authed(vctx, await login(vctx));
+      const synced = await vapi.post('/api/verifier/sync-projects').send({
+        projects: [
+          {
+            externalId: 'p-one',
+            title: '项目一',
+            category: 'ops',
+            status: 'active',
+            heartbeatDays: 7,
+            lastActivityAt: vctx.getNow().toISOString(),
+          },
+          {
+            externalId: 'p-two',
+            title: '项目二',
+            category: 'dev',
+            status: 'active',
+            heartbeatDays: 7,
+            lastActivityAt: vctx.getNow().toISOString(),
+          },
+        ],
+        syncSource: 'v41-radar',
+        focusTasks: [
+          {
+            externalId: 'p1-active',
+            projectExternalId: 'p-one',
+            title: '项目一活跃任务',
+            priorityScore: 80,
+            baseRewardAmount: 10,
+          },
+          {
+            externalId: 'p1-pending',
+            projectExternalId: 'p-one',
+            title: '项目一待验收任务',
+            priorityScore: 70,
+            baseRewardAmount: 10,
+          },
+          {
+            externalId: 'p1-completed',
+            projectExternalId: 'p-one',
+            title: '项目一已完成任务',
+            priorityScore: 60,
+            baseRewardAmount: 10,
+          },
+          {
+            externalId: 'p2-active',
+            projectExternalId: 'p-two',
+            title: '项目二活跃任务',
+            priorityScore: 50,
+            baseRewardAmount: 10,
+          },
+        ],
+      });
+      expect(synced.status).toBe(200);
+      const projects = synced.body.bootstrap.radarProjects as RadarProject[];
+      const p1 = projects.find((project) => project.externalId === 'p-one')!;
+      const p2 = projects.find((project) => project.externalId === 'p-two')!;
+      const tasks = synced.body.bootstrap.focusTasks as FocusTask[];
+      const p1Active = tasks.find((task) => task.externalId === 'p1-active')!;
+      const p1Pending = tasks.find((task) => task.externalId === 'p1-pending')!;
+      const p1Completed = tasks.find((task) => task.externalId === 'p1-completed')!;
+
+      expect((await player.post(`/api/focus-tasks/${p1Active.id}/snooze`).send({ hours: 24 })).status).toBe(200);
+      expect((await player.post(`/api/focus-tasks/${p1Pending.id}/submit`).send({ note: '待验收' })).status).toBe(200);
+      expect((await player.post(`/api/focus-tasks/${p1Completed.id}/submit`).send({ note: '完成' })).status).toBe(200);
+      expect(
+        (
+          await vapi.post(`/api/verifier/focus-tasks/${p1Completed.id}/approve`).send({
+            evidenceType: 'log',
+            evidenceSummary: 'verified',
+            splitRelease: false,
+          })
+        ).status,
+      ).toBe(200);
+      const balanceBeforeDismiss = ((await player.get('/api/bootstrap')).body as BootstrapResponse).stats
+        .totalBalance;
+
+      const dismissed = await player
+        .post(`/api/radar-projects/${p1.id}/dismiss`)
+        .send({ reason: '  项目暂停  ' });
+      expect(dismissed.status).toBe(200);
+      expect(dismissed.body.radarProject).toMatchObject({
+        playerDismissed: true,
+        dismissedAt: vctx.getNow().toISOString(),
+        dismissReason: '项目暂停',
+      });
+      const afterDismiss = dismissed.body.bootstrap.focusTasks as FocusTask[];
+      const afterDismissByExternalId = (externalId: string) =>
+        afterDismiss.find((task) => task.externalId === externalId)!;
+      expect(afterDismissByExternalId('p1-active')).toMatchObject({
+        status: 'dismissed',
+        dismissReason: '项目暂停',
+        submittedAt: null,
+        snoozedUntil: null,
+      });
+      expect(afterDismissByExternalId('p1-pending')).toMatchObject({
+        status: 'dismissed',
+        dismissReason: '项目暂停',
+        submittedAt: null,
+      });
+      expect(afterDismissByExternalId('p1-completed').status).toBe('completed');
+      expect(afterDismissByExternalId('p2-active').status).toBe('active');
+      expect(dismissed.body.bootstrap.stats.totalBalance).toBe(balanceBeforeDismiss);
+
+      const restored = await player.post(`/api/radar-projects/${p1.id}/restore`).send({});
+      expect(restored.status).toBe(200);
+      expect(restored.body.radarProject).toMatchObject({
+        playerDismissed: false,
+        dismissedAt: null,
+        dismissReason: '',
+      });
+      const afterRestore = restored.body.bootstrap.focusTasks as FocusTask[];
+      expect(afterRestore.find((task) => task.externalId === 'p1-active')!.status).toBe('dismissed');
+      expect(afterRestore.find((task) => task.externalId === 'p1-pending')!.status).toBe('dismissed');
+
+      const dismissedWithoutReason = await player.post(`/api/radar-projects/${p2.id}/dismiss`).send({});
+      expect(dismissedWithoutReason.status).toBe(200);
+      expect(dismissedWithoutReason.body.radarProject).toMatchObject({
+        playerDismissed: true,
+        dismissReason: '',
+      });
+      expect(
+        (dismissedWithoutReason.body.bootstrap.focusTasks as FocusTask[]).find(
+          (task) => task.externalId === 'p2-active',
+        ),
+      ).toMatchObject({ status: 'dismissed', dismissReason: '所属项目已弃用' });
+      expect((await player.post(`/api/radar-projects/${p2.id}/restore`).send({})).status).toBe(200);
+
+      const missing = await player.post('/api/radar-projects/no-such-project/dismiss').send({});
+      expect(missing.status).toBe(404);
+      expect(missing.body.error).toBe('RADAR_PROJECT_NOT_FOUND');
+    } finally {
+      vctx.db.close();
+    }
+  });
+
+  it('tombstones dismissed focus tasks and tasks under dismissed radar projects across future syncs', async () => {
+    const vctx = createTestContext({ verifierApiKey: VERIFIER_KEY });
+    try {
+      const vapi = verifierApi(vctx);
+      const player = authed(vctx, await login(vctx));
+      const synced = await vapi.post('/api/verifier/sync-projects').send({
+        projects: [
+          {
+            externalId: 'p-live',
+            title: '活跃项目',
+            category: 'dev',
+            status: 'active',
+            heartbeatDays: 7,
+            lastActivityAt: vctx.getNow().toISOString(),
+          },
+          {
+            externalId: 'p-dismissed',
+            title: '将被弃用项目',
+            category: 'ops',
+            status: 'active',
+            heartbeatDays: 7,
+            lastActivityAt: vctx.getNow().toISOString(),
+          },
+        ],
+        syncSource: 'v41-sync',
+        focusTasks: [
+          {
+            externalId: 't-dismissed',
+            projectExternalId: 'p-live',
+            projectTitle: '活跃项目',
+            title: '玩家弃用任务',
+            priorityScore: 90,
+            baseRewardAmount: 20,
+            spec: { sourceRef: 'GERE-7' },
+          },
+          {
+            externalId: 't-project-active',
+            projectExternalId: 'p-dismissed',
+            projectTitle: '将被弃用项目',
+            title: '项目内活跃任务',
+            priorityScore: 80,
+            baseRewardAmount: 20,
+          },
+          {
+            externalId: 't-project-pending',
+            projectExternalId: 'p-dismissed',
+            projectTitle: '将被弃用项目',
+            title: '项目内待验收任务',
+            priorityScore: 70,
+            baseRewardAmount: 20,
+          },
+          {
+            externalId: 't-project-completed',
+            projectExternalId: 'p-dismissed',
+            projectTitle: '将被弃用项目',
+            title: '项目内已完成任务',
+            priorityScore: 60,
+            baseRewardAmount: 20,
+          },
+          {
+            externalId: 't-live',
+            projectExternalId: 'p-live',
+            projectTitle: '活跃项目',
+            title: '正常任务',
+            priorityScore: 50,
+            baseRewardAmount: 20,
+          },
+        ],
+      });
+      expect(synced.status).toBe(200);
+      const initialTasks = synced.body.bootstrap.focusTasks as FocusTask[];
+      const dismissedTask = initialTasks.find((task) => task.externalId === 't-dismissed')!;
+      const projectPending = initialTasks.find((task) => task.externalId === 't-project-pending')!;
+      const projectCompleted = initialTasks.find((task) => task.externalId === 't-project-completed')!;
+
+      expect(
+        (await player.post(`/api/focus-tasks/${dismissedTask.id}/dismiss`).send({ reason: '重复任务' })).status,
+      ).toBe(200);
+      const ack = await vapi
+        .post('/api/verifier/dismissals/ack')
+        .send({ focusTaskIds: [dismissedTask.id] });
+      expect(ack.status).toBe(200);
+      expect(ack.body.ackedFocusTasks).toBe(1);
+      const dismissedRowBefore = vctx.db
+        .prepare(
+          "SELECT status, dismissed_at, dismiss_reason, dismiss_synced_at FROM focus_tasks WHERE id = ?",
+        )
+        .get(dismissedTask.id) as {
+        status: string;
+        dismissed_at: string | null;
+        dismiss_reason: string;
+        dismiss_synced_at: string | null;
+      };
+      expect(dismissedRowBefore.dismiss_synced_at).toBe(vctx.getNow().toISOString());
+
+      expect(
+        (await player.post(`/api/focus-tasks/${projectPending.id}/submit`).send({ note: '待验收' })).status,
+      ).toBe(200);
+      expect(
+        (await player.post(`/api/focus-tasks/${projectCompleted.id}/submit`).send({ note: '完成' })).status,
+      ).toBe(200);
+      expect(
+        (
+          await vapi.post(`/api/verifier/focus-tasks/${projectCompleted.id}/approve`).send({
+            evidenceType: 'log',
+            evidenceSummary: 'verified',
+            splitRelease: false,
+          })
+        ).status,
+      ).toBe(200);
+
+      const projectTombstoneAt = '2026-03-03T00:00:00.000Z';
+      vctx.db
+        .prepare(
+          `UPDATE radar_projects
+           SET player_dismissed = 1, dismissed_at = ?, dismiss_reason = ?, dismiss_synced_at = ?
+           WHERE external_id = 'p-dismissed'`,
+        )
+        .run(projectTombstoneAt, '上游弃用', projectTombstoneAt);
+
+      const resynced = await vapi.post('/api/verifier/sync-projects').send({
+        projects: [
+          {
+            externalId: 'p-live',
+            title: '活跃项目更新',
+            category: 'dev',
+            status: 'active',
+            heartbeatDays: 7,
+            lastActivityAt: vctx.getNow().toISOString(),
+          },
+          {
+            externalId: 'p-dismissed',
+            title: '被弃用项目更新',
+            category: 'ops',
+            status: 'paused',
+            heartbeatDays: 7,
+            lastActivityAt: vctx.getNow().toISOString(),
+          },
+        ],
+        syncSource: 'v41-sync',
+        replaceFocusTasks: true,
+        focusTasks: [
+          {
+            externalId: 't-dismissed',
+            projectExternalId: 'p-live',
+            projectTitle: '活跃项目',
+            title: '玩家弃用任务更新',
+            priorityScore: 95,
+            baseRewardAmount: 25,
+            spec: { sourceRef: 'GERE-7' },
+          },
+          {
+            externalId: 't-project-active',
+            projectExternalId: 'p-dismissed',
+            projectTitle: '被弃用项目更新',
+            title: '项目内活跃任务更新',
+            priorityScore: 85,
+            baseRewardAmount: 25,
+          },
+          {
+            externalId: 't-project-pending',
+            projectExternalId: 'p-dismissed',
+            projectTitle: '被弃用项目更新',
+            title: '项目内待验收任务更新',
+            priorityScore: 75,
+            baseRewardAmount: 25,
+          },
+          {
+            externalId: 't-project-completed',
+            projectExternalId: 'p-dismissed',
+            projectTitle: '被弃用项目更新',
+            title: '项目内已完成任务更新',
+            priorityScore: 65,
+            baseRewardAmount: 25,
+          },
+          {
+            externalId: 't-project-new',
+            projectExternalId: 'p-dismissed',
+            projectTitle: '被弃用项目更新',
+            title: '项目内新任务',
+            priorityScore: 55,
+            baseRewardAmount: 25,
+          },
+          {
+            externalId: 't-live',
+            projectExternalId: 'p-live',
+            projectTitle: '活跃项目更新',
+            title: '正常任务更新',
+            priorityScore: 50,
+            baseRewardAmount: 25,
+          },
+        ],
+      });
+      expect(resynced.status).toBe(200);
+      const resyncedTasks = resynced.body.bootstrap.focusTasks as FocusTask[];
+      const resyncedByExternalId = (externalId: string) =>
+        resyncedTasks.find((task) => task.externalId === externalId)!;
+      expect(resyncedByExternalId('t-dismissed')).toMatchObject({
+        status: 'dismissed',
+        dismissReason: '重复任务',
+        dismissedAt: dismissedRowBefore.dismissed_at,
+      });
+      expect(resyncedByExternalId('t-project-active')).toMatchObject({
+        status: 'dismissed',
+        dismissReason: '上游弃用',
+      });
+      expect(resyncedByExternalId('t-project-pending').status).toBe('pending_review');
+      expect(resyncedByExternalId('t-project-completed').status).toBe('completed');
+      expect(resyncedByExternalId('t-project-new')).toMatchObject({
+        status: 'dismissed',
+        dismissReason: '上游弃用',
+      });
+      expect(resyncedByExternalId('t-live').status).toBe('active');
+
+      const dismissedRowAfter = vctx.db
+        .prepare(
+          "SELECT status, dismissed_at, dismiss_reason, dismiss_synced_at FROM focus_tasks WHERE id = ?",
+        )
+        .get(dismissedTask.id) as typeof dismissedRowBefore;
+      expect(dismissedRowAfter).toEqual(dismissedRowBefore);
+      const autoDismissedRow = vctx.db
+        .prepare(
+          "SELECT status, dismiss_reason, dismiss_synced_at FROM focus_tasks WHERE external_id = 't-project-new'",
+        )
+        .get() as { status: string; dismiss_reason: string; dismiss_synced_at: string | null };
+      expect(autoDismissedRow).toMatchObject({
+        status: 'dismissed',
+        dismiss_reason: '上游弃用',
+        dismiss_synced_at: vctx.getNow().toISOString(),
+      });
+      expect(
+        vctx.db
+          .prepare(
+            "SELECT player_dismissed, dismissed_at, dismiss_reason, dismiss_synced_at FROM radar_projects WHERE external_id = 'p-dismissed'",
+          )
+          .get(),
+      ).toMatchObject({
+        player_dismissed: 1,
+        dismissed_at: projectTombstoneAt,
+        dismiss_reason: '上游弃用',
+        dismiss_synced_at: projectTombstoneAt,
+      });
+
+      const resyncedAgain = await vapi.post('/api/verifier/sync-projects').send({
+        projects: [
+          {
+            externalId: 'p-live',
+            title: '活跃项目再次更新',
+            category: 'dev',
+            status: 'active',
+            heartbeatDays: 7,
+            lastActivityAt: vctx.getNow().toISOString(),
+          },
+          {
+            externalId: 'p-dismissed',
+            title: '被弃用项目再次更新',
+            category: 'ops',
+            status: 'paused',
+            heartbeatDays: 7,
+            lastActivityAt: vctx.getNow().toISOString(),
+          },
+        ],
+        syncSource: 'v41-sync',
+        replaceFocusTasks: true,
+        focusTasks: [
+          {
+            externalId: 't-live',
+            projectExternalId: 'p-live',
+            projectTitle: '活跃项目再次更新',
+            title: '正常任务再次更新',
+            priorityScore: 55,
+            baseRewardAmount: 25,
+          },
+        ],
+      });
+      expect(resyncedAgain.status).toBe(200);
+      const finalTasks = resyncedAgain.body.bootstrap.focusTasks as FocusTask[];
+      expect(finalTasks.find((task) => task.externalId === 't-dismissed')!.status).toBe('dismissed');
+      expect(finalTasks.find((task) => task.externalId === 't-project-new')!.status).toBe('dismissed');
+      expect(finalTasks.find((task) => task.externalId === 't-project-pending')!.status).toBe(
+        'pending_review',
+      );
+      expect(finalTasks.find((task) => task.externalId === 't-live')!.status).toBe('active');
+    } finally {
+      vctx.db.close();
+    }
+  });
+
+  it('requires verifier bearer auth for dismissal sync-back and clears unsynced rows on ack', async () => {
+    const vctx = createTestContext({ verifierApiKey: VERIFIER_KEY });
+    try {
+      const vapi = verifierApi(vctx);
+      const player = authed(vctx, await login(vctx));
+      const synced = await vapi.post('/api/verifier/sync-projects').send({
+        projects: [
+          {
+            externalId: 'p-task',
+            title: '任务项目',
+            category: 'dev',
+            status: 'active',
+            heartbeatDays: 7,
+            lastActivityAt: vctx.getNow().toISOString(),
+          },
+          {
+            externalId: 'p-empty',
+            title: '空项目',
+            category: 'ops',
+            status: 'active',
+            heartbeatDays: 7,
+            lastActivityAt: vctx.getNow().toISOString(),
+          },
+        ],
+        syncSource: 'v41-dismissals',
+        focusTasks: [
+          {
+            externalId: 't-verifier-dismiss',
+            projectExternalId: 'p-task',
+            projectTitle: '任务项目',
+            title: '弃用任务',
+            priorityScore: 80,
+            baseRewardAmount: 15,
+            spec: { sourceRef: 'GERE-7' },
+          },
+        ],
+      });
+      expect(synced.status).toBe(200);
+      const task = (synced.body.bootstrap.focusTasks as FocusTask[]).find(
+        (item) => item.externalId === 't-verifier-dismiss',
+      )!;
+      const emptyProject = (synced.body.bootstrap.radarProjects as RadarProject[]).find(
+        (item) => item.externalId === 'p-empty',
+      )!;
+
+      expect((await request(vctx.app).get('/api/verifier/dismissals')).status).toBe(401);
+      expect(
+        (await request(vctx.app).post('/api/verifier/dismissals/ack').send({})).status,
+      ).toBe(401);
+      expect(
+        (
+          await request(vctx.app)
+            .get('/api/verifier/dismissals')
+            .set('Authorization', 'Bearer wrong-token')
+        ).status,
+      ).toBe(401);
+
+      expect(
+        (
+          await player
+            .post(`/api/focus-tasks/${task.id}/dismiss`)
+            .send({ reason: '  不再需要  ' })
+        ).status,
+      ).toBe(200);
+      expect(
+        (
+          await player
+            .post(`/api/radar-projects/${emptyProject.id}/dismiss`)
+            .send({ reason: '暂停项目' })
+        ).status,
+      ).toBe(200);
+
+      const pending = await vapi.get('/api/verifier/dismissals');
+      expect(pending.status).toBe(200);
+      expect(pending.body).toEqual({
+        focusTasks: [
+          {
+            id: task.id,
+            externalId: 't-verifier-dismiss',
+            projectExternalId: 'p-task',
+            projectTitle: '任务项目',
+            title: '弃用任务',
+            sourceRef: 'GERE-7',
+            dismissReason: '不再需要',
+            dismissedAt: vctx.getNow().toISOString(),
+          },
+        ],
+        radarProjects: [
+          {
+            id: emptyProject.id,
+            externalId: 'p-empty',
+            title: '空项目',
+            dismissReason: '暂停项目',
+            dismissedAt: vctx.getNow().toISOString(),
+          },
+        ],
+      });
+
+      const ack = await vapi.post('/api/verifier/dismissals/ack').send({
+        focusTaskIds: [task.id, 'missing-task'],
+        radarProjectIds: [emptyProject.id, 'missing-project'],
+      });
+      expect(ack.status).toBe(200);
+      expect(ack.body).toEqual({
+        ok: true,
+        ackedFocusTasks: 1,
+        ackedRadarProjects: 1,
+      });
+      expect((await vapi.get('/api/verifier/dismissals')).body).toEqual({
+        focusTasks: [],
+        radarProjects: [],
+      });
+      expect(
+        (
+          vctx.db
+            .prepare('SELECT dismiss_synced_at FROM focus_tasks WHERE id = ?')
+            .get(task.id) as { dismiss_synced_at: string | null }
+        ).dismiss_synced_at,
+      ).toBe(vctx.getNow().toISOString());
+      expect(
+        (
+          vctx.db
+            .prepare('SELECT dismiss_synced_at FROM radar_projects WHERE id = ?')
+            .get(emptyProject.id) as { dismiss_synced_at: string | null }
+        ).dismiss_synced_at,
+      ).toBe(vctx.getNow().toISOString());
+
+      // Duplicate ack should return 0 changes (requires dismiss_synced_at IS NULL)
+      const dupAck = await vapi.post('/api/verifier/dismissals/ack').send({
+        focusTaskIds: [task.id],
+        radarProjectIds: [emptyProject.id],
+      });
+      expect(dupAck.status).toBe(200);
+      expect(dupAck.body).toEqual({ ok: true, ackedFocusTasks: 0, ackedRadarProjects: 0 });
+    } finally {
+      vctx.db.close();
+    }
+  });
+
+  it('blocks stale approve/reject on dismissed or withdrawn tasks, preserves restored tasks across sync, and does not enqueue external issue cancellations on project dismissal', async () => {
+    const vctx = createTestContext({ verifierApiKey: VERIFIER_KEY });
+    try {
+      const vapi = verifierApi(vctx);
+      const player = authed(vctx, await login(vctx));
+      const synced = await vapi.post('/api/verifier/sync-projects').send({
+        projects: [
+          {
+            externalId: 'multica:p-keep',
+            title: '保留项目',
+            category: 'ops',
+            status: 'active',
+            heartbeatDays: 3,
+            lastActivityAt: vctx.getNow().toISOString(),
+          },
+          {
+            externalId: 'multica:p-drop',
+            title: '弃用项目',
+            category: 'ops',
+            status: 'active',
+            heartbeatDays: 3,
+            lastActivityAt: vctx.getNow().toISOString(),
+          },
+        ],
+        syncSource: 'v41-p1',
+        focusTasks: [
+          {
+            externalId: 'focus:issue:t-withdraw',
+            projectExternalId: 'multica:p-keep',
+            title: '可撤回与弃用任务',
+            priorityScore: 90,
+            baseRewardAmount: 50,
+            rewardShards: 1,
+          },
+          {
+            externalId: 'focus:issue:t-child',
+            projectExternalId: 'multica:p-drop',
+            title: '弃用项目子任务',
+            priorityScore: 80,
+            baseRewardAmount: 40,
+          },
+        ],
+      });
+      expect(synced.status).toBe(200);
+      const tWithdraw = (synced.body.bootstrap.focusTasks as FocusTask[]).find(
+        (item) => item.externalId === 'focus:issue:t-withdraw',
+      )!;
+      const tChild = (synced.body.bootstrap.focusTasks as FocusTask[]).find(
+        (item) => item.externalId === 'focus:issue:t-child',
+      )!;
+      const pDrop = (synced.body.bootstrap.radarProjects as RadarProject[]).find(
+        (item) => item.externalId === 'multica:p-drop',
+      )!;
+
+      // 1. Stale approve/reject rejected with 409 on active, withdrawn, and dismissed tasks
+      expect(
+        (await vapi.post(`/api/verifier/focus-tasks/${tWithdraw.id}/approve`).send({ evidenceType: 'log', evidenceSummary: 'stale' })).status,
+      ).toBe(409);
+      expect((await player.post(`/api/focus-tasks/${tWithdraw.id}/submit`).send({ note: '提交' })).status).toBe(200);
+      expect((await player.post(`/api/focus-tasks/${tWithdraw.id}/withdraw`).send({})).status).toBe(200);
+      expect(
+        (await vapi.post(`/api/verifier/focus-tasks/${tWithdraw.id}/approve`).send({ evidenceType: 'log', evidenceSummary: 'after withdraw' })).status,
+      ).toBe(409);
+      expect(
+        (await vapi.post(`/api/verifier/focus-tasks/${tWithdraw.id}/reject`).send({ reason: 'after withdraw' })).status,
+      ).toBe(409);
+
+      expect((await player.post(`/api/focus-tasks/${tWithdraw.id}/dismiss`).send({ reason: '临时不要' })).status).toBe(200);
+      expect(
+        (await vapi.post(`/api/verifier/focus-tasks/${tWithdraw.id}/approve`).send({ evidenceType: 'log', evidenceSummary: 'after dismiss' })).status,
+      ).toBe(409);
+      expect(
+        (await vapi.post(`/api/verifier/focus-tasks/${tWithdraw.id}/reject`).send({ reason: 'after dismiss' })).status,
+      ).toBe(409);
+
+      // 2. Restored task survives subsequent replaceFocusTasks sync even if absent from open issues
+      expect((await player.post(`/api/focus-tasks/${tWithdraw.id}/restore`).send({})).status).toBe(200);
+      const resyncAfterRestore = await vapi.post('/api/verifier/sync-projects').send({
+        projects: [
+          {
+            externalId: 'multica:p-keep',
+            title: '保留项目',
+            category: 'ops',
+            status: 'active',
+            heartbeatDays: 3,
+            lastActivityAt: vctx.getNow().toISOString(),
+          },
+        ],
+        syncSource: 'v41-p1',
+        focusTasks: [
+          {
+            externalId: 'focus:issue:t-child',
+            projectExternalId: 'multica:p-drop',
+            title: '弃用项目子任务',
+            priorityScore: 80,
+            baseRewardAmount: 40,
+          },
+        ],
+        replaceFocusTasks: true,
+      });
+      expect(resyncAfterRestore.status).toBe(200);
+      expect(
+        (resyncAfterRestore.body.bootstrap.focusTasks as FocusTask[]).find((item) => item.id === tWithdraw.id)!.status,
+      ).toBe('active');
+
+      // 3. Project dismissal suppresses child & future tasks locally WITHOUT enqueuing child issue cancellations
+      expect((await player.post(`/api/radar-projects/${pDrop.id}/dismiss`).send({ reason: '项目停摆' })).status).toBe(200);
+      // Child cannot be restored while parent project is still dismissed
+      const childRestoreBlocked = await player.post(`/api/focus-tasks/${tChild.id}/restore`).send({});
+      expect(childRestoreBlocked.status).toBe(409);
+      expect(childRestoreBlocked.body.error).toBe('PROJECT_DISMISSED');
+
+      // Future task imported under dismissed project is suppressed locally but NOT enqueued in /api/verifier/dismissals
+      const resyncFuture = await vapi.post('/api/verifier/sync-projects').send({
+        projects: [
+          {
+            externalId: 'multica:p-drop',
+            title: '弃用项目',
+            category: 'ops',
+            status: 'active',
+            heartbeatDays: 3,
+            lastActivityAt: vctx.getNow().toISOString(),
+          },
+        ],
+        syncSource: 'v41-p1',
+        focusTasks: [
+          {
+            externalId: 'focus:issue:t-future-child',
+            projectExternalId: 'multica:p-drop',
+            title: '未来新建子任务',
+            priorityScore: 85,
+            baseRewardAmount: 40,
+          },
+        ],
+      });
+      expect(resyncFuture.status).toBe(200);
+      const futureChild = (resyncFuture.body.bootstrap.focusTasks as FocusTask[]).find(
+        (item) => item.externalId === 'focus:issue:t-future-child',
+      )!;
+      expect(futureChild.status).toBe('dismissed');
+
+      const pendingDismissals = await vapi.get('/api/verifier/dismissals');
+      expect(pendingDismissals.status).toBe(200);
+      expect(pendingDismissals.body.focusTasks).toEqual([]);
+      expect(pendingDismissals.body.radarProjects).toHaveLength(1);
+      expect(pendingDismissals.body.radarProjects[0].id).toBe(pDrop.id);
+    } finally {
+      vctx.db.close();
+    }
+  });
+});

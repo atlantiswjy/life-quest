@@ -23,6 +23,7 @@ import {
   verifyPassword,
 } from './auth.js';
 import {
+  ackVerifierDismissals,
   archiveAction,
   archiveGoal,
   approveFocusTask,
@@ -38,8 +39,11 @@ import {
   createWish,
   deleteMilestone,
   deleteWish,
+  dismissFocusTask,
+  dismissRadarProject,
   exportData,
   getBootstrap,
+  getVerifierDismissals,
   getVerifierPending,
   getWeightPhoto,
   HttpError,
@@ -54,6 +58,8 @@ import {
   rejectWeightLog,
   releaseMatureEscrow,
   resistWish,
+  restoreFocusTask,
+  restoreRadarProject,
   submitFocusTask,
   submitMilestone,
   syncProjects,
@@ -68,6 +74,7 @@ import {
   updateMilestone,
   updateWish,
   unsnoozeFocusTask,
+  withdrawFocusTask,
 } from './game.js';
 import {
   parseWishLink,
@@ -183,6 +190,10 @@ const focusTaskStepsSchema = z.object({
 const focusTaskSnoozeSchema = z.object({
   hours: z.number().finite().optional(),
   reason: z.string().max(500).optional(),
+});
+
+const dismissSchema = z.object({
+  reason: z.string().max(300).optional(),
 });
 
 const weightLogSchema = z.object({
@@ -370,6 +381,11 @@ const syncProjectsSchema = z.object({
   focusTasks: z.array(syncFocusTaskSchema).max(100).optional(),
   replaceFocusTasks: z.boolean().optional(),
   syncSource: z.string().trim().max(200).optional(),
+});
+
+const verifierDismissalsAckSchema = z.object({
+  focusTaskIds: z.array(z.string().trim().min(1).max(200)).max(1000).optional(),
+  radarProjectIds: z.array(z.string().trim().min(1).max(200)).max(1000).optional(),
 });
 
 const verifierWishSchema = z.object({
@@ -794,6 +810,15 @@ export function createApp(options: CreateAppOptions = {}): Express {
     res.json(syncProjects(db, body, now(), authRequired, verifierEnabled));
   });
 
+  app.get('/api/verifier/dismissals', (_req, res) => {
+    res.json(getVerifierDismissals(db));
+  });
+
+  app.post('/api/verifier/dismissals/ack', (req, res) => {
+    const body = verifierDismissalsAckSchema.parse(req.body ?? {});
+    res.json(ackVerifierDismissals(db, body, now()));
+  });
+
   app.post('/api/verifier/wishes', async (req, res, next) => {
     try {
       const body = verifierWishSchema.parse(req.body ?? {});
@@ -942,6 +967,19 @@ export function createApp(options: CreateAppOptions = {}): Express {
     res.json(submitFocusTask(db, String(req.params.id), body, now(), authRequired, verifierEnabled));
   });
 
+  app.post('/api/focus-tasks/:id/dismiss', (req, res) => {
+    const body = dismissSchema.parse(req.body ?? {});
+    res.json(dismissFocusTask(db, String(req.params.id), body, now(), authRequired, verifierEnabled));
+  });
+
+  app.post('/api/focus-tasks/:id/restore', (req, res) => {
+    res.json(restoreFocusTask(db, String(req.params.id), now(), authRequired, verifierEnabled));
+  });
+
+  app.post('/api/focus-tasks/:id/withdraw', (req, res) => {
+    res.json(withdrawFocusTask(db, String(req.params.id), now(), authRequired, verifierEnabled));
+  });
+
   app.post('/api/focus-tasks/:id/steps', (req, res) => {
     const body = focusTaskStepsSchema.parse(req.body ?? {});
     res.json(
@@ -965,6 +1003,17 @@ export function createApp(options: CreateAppOptions = {}): Express {
 
   app.post('/api/focus-tasks/:id/unsnooze', (req, res) => {
     res.json(unsnoozeFocusTask(db, String(req.params.id), now(), authRequired, verifierEnabled));
+  });
+
+  app.post('/api/radar-projects/:id/dismiss', (req, res) => {
+    const body = dismissSchema.parse(req.body ?? {});
+    res.json(
+      dismissRadarProject(db, String(req.params.id), body, now(), authRequired, verifierEnabled),
+    );
+  });
+
+  app.post('/api/radar-projects/:id/restore', (req, res) => {
+    res.json(restoreRadarProject(db, String(req.params.id), now(), authRequired, verifierEnabled));
   });
 
   app.post('/api/buckets/transfer', (req, res) => {

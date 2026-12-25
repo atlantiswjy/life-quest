@@ -438,7 +438,12 @@ def _sentences(lines: list[str]) -> list[str]:
 
 def _is_past_progress_line(text: str) -> bool:
     stripped = _clean_inline(text)
-    return bool(re.match(r"^(?:已完成|已找到|已核实|已通过|已上线|已修复|已同步|本次完成)", stripped))
+    return bool(
+        re.match(
+            r"^(?:已完成|已找到|已核实|已通过|已上线|已修复|已同步|本次完成|背景\s*[:：]|现状\s*[:：]|说明\s*[:：]|原因\s*[:：])",
+            stripped,
+        )
+    )
 
 
 def _extract_steps(description: str, title: str) -> list[str]:
@@ -1078,6 +1083,114 @@ def push_sync(base_url: str, api_key: str, payload: dict[str, Any]) -> dict[str,
     return response if isinstance(response, dict) else {}
 
 
+def _dismissal_reason(item: dict[str, Any]) -> str:
+    reason = str(item.get("dismissReason") or item.get("dismiss_reason") or "").strip()
+    return reason or "已弃用"
+
+
+def _run_sync_board_mutation(sync_script: str, args: list[str]) -> bool:
+    try:
+        process = subprocess.run(
+            [sys.executable, "-X", "utf8", sync_script, *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+            **no_window_kwargs(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return process.returncode == 0
+
+
+def sync_dismissals_to_board(base_url: str, api_key: str, sync_script: str) -> dict[str, int]:
+    counts = {"closedIssues": 0, "pausedProjects": 0}
+    try:
+        response = request_json(
+            "GET",
+            base_url.rstrip("/") + "/api/verifier/dismissals",
+            api_key=api_key,
+        )
+    except Exception:
+        return counts
+
+    if not isinstance(response, dict):
+        return counts
+
+    focus_tasks = response.get("focusTasks")
+    radar_projects = response.get("radarProjects")
+    focus_items = (
+        [item for item in focus_tasks if isinstance(item, dict)]
+        if isinstance(focus_tasks, list)
+        else []
+    )
+    radar_items = (
+        [item for item in radar_projects if isinstance(item, dict)]
+        if isinstance(radar_projects, list)
+        else []
+    )
+
+    acked_focus_ids: list[str] = []
+    acked_project_ids: list[str] = []
+
+    for task in focus_items:
+        external_id = str(task.get("externalId") or "").strip()
+        if external_id.startswith("focus:issue:"):
+            ref = external_id[len("focus:issue:") :].strip()
+        else:
+            ref = str(task.get("sourceRef") or "").strip()
+        if not ref:
+            continue
+        comment = f"在人生赏金中标记弃用：{_dismissal_reason(task)}"
+        if not _run_sync_board_mutation(
+            sync_script,
+            ["close-issue", "--ref", ref, "--status", "cancelled", "--comment", comment],
+        ):
+            continue
+        counts["closedIssues"] += 1
+        task_id = str(task.get("id") or "").strip()
+        if task_id and task_id not in acked_focus_ids:
+            acked_focus_ids.append(task_id)
+
+    for project in radar_items:
+        external_id = str(project.get("externalId") or "").strip()
+        if not external_id.startswith("multica:"):
+            continue
+        ref = external_id[len("multica:") :].strip()
+        if not ref:
+            continue
+        if not _run_sync_board_mutation(
+            sync_script,
+            ["update-project-status", "--project", ref, "--status", "paused"],
+        ):
+            continue
+        counts["pausedProjects"] += 1
+        project_id = str(project.get("id") or "").strip()
+        if project_id and project_id not in acked_project_ids:
+            acked_project_ids.append(project_id)
+
+    chunk_size = 500
+    for start in range(0, max(len(acked_focus_ids), len(acked_project_ids)), chunk_size):
+        focus_chunk = acked_focus_ids[start : start + chunk_size]
+        project_chunk = acked_project_ids[start : start + chunk_size]
+        if not focus_chunk and not project_chunk:
+            continue
+        try:
+            request_json(
+                "POST",
+                base_url.rstrip("/") + "/api/verifier/dismissals/ack",
+                {
+                    "focusTaskIds": focus_chunk,
+                    "radarProjectIds": project_chunk,
+                },
+                api_key=api_key,
+            )
+        except Exception as error:
+            print(f"warning: failed to ack synced dismissals: {error}", file=sys.stderr)
+
+    return counts
+
+
 def _record_sync_result(success: bool, path: Path) -> None:
     state = read_json(path, {})
     failures = int(state.get("consecutiveFailures", 0)) if isinstance(state, dict) else 0
@@ -1124,6 +1237,11 @@ def main() -> int:
         except Exception:
             pending_outbox = read_outbox(outbox_path)
             pending_events = list(pending_outbox.get("events", []))
+
+    try:
+        dismissals = sync_dismissals_to_board(base_url, api_key, sync_script)
+    except Exception:
+        dismissals = {"closedIssues": 0, "pausedProjects": 0}
 
     try:
         list_response = run_sync_command(sync_script, "list-projects")
@@ -1178,6 +1296,8 @@ def main() -> int:
                 "syncedProjects": result.get("syncedProjects"),
                 "syncedFocusTasks": result.get("syncedFocusTasks"),
                 "flushedPendingEvents": len(pending_events),
+                "closedDismissedIssues": dismissals.get("closedIssues", 0),
+                "pausedDismissedProjects": dismissals.get("pausedProjects", 0),
                 "at": datetime.now(timezone.utc).isoformat(),
             },
             ensure_ascii=False,

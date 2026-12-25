@@ -7,6 +7,7 @@ import type {
   Milestone,
   MilestoneCompleteResponse,
   ParsedWishLinkResponse,
+  RadarProject,
   ReflectionRating,
   WeightLogMutationResponse,
 } from "../shared/types";
@@ -133,6 +134,31 @@ export const rest = {
   unsnoozeFocusTask: (taskId: string) =>
     api.post<{ focusTask: FocusTask; bootstrap: BootstrapResponse }>(
       `/api/focus-tasks/${encodeURIComponent(taskId)}/unsnooze`,
+      {},
+    ),
+  dismissFocusTask: (taskId: string, payload: { reason?: string } = {}) =>
+    api.post<{ focusTask: FocusTask; bootstrap: BootstrapResponse }>(
+      `/api/focus-tasks/${encodeURIComponent(taskId)}/dismiss`,
+      payload,
+    ),
+  restoreFocusTask: (taskId: string) =>
+    api.post<{ focusTask: FocusTask; bootstrap: BootstrapResponse }>(
+      `/api/focus-tasks/${encodeURIComponent(taskId)}/restore`,
+      {},
+    ),
+  withdrawFocusTask: (taskId: string) =>
+    api.post<{ focusTask: FocusTask; bootstrap: BootstrapResponse }>(
+      `/api/focus-tasks/${encodeURIComponent(taskId)}/withdraw`,
+      {},
+    ),
+  dismissRadarProject: (projectId: string, payload: { reason?: string } = {}) =>
+    api.post<{ radarProject: RadarProject; bootstrap: BootstrapResponse }>(
+      `/api/radar-projects/${encodeURIComponent(projectId)}/dismiss`,
+      payload,
+    ),
+  restoreRadarProject: (projectId: string) =>
+    api.post<{ radarProject: RadarProject; bootstrap: BootstrapResponse }>(
+      `/api/radar-projects/${encodeURIComponent(projectId)}/restore`,
       {},
     ),
   undoCheckin: (checkinId: string) => api.delete<{ ok: true; bootstrap: BootstrapResponse }>(

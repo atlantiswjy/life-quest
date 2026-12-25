@@ -241,6 +241,9 @@ interface FocusTaskRow {
   snoozed_until: string | null;
   snooze_count: number;
   status: string;
+  dismissed_at: string | null;
+  dismiss_reason: string;
+  dismiss_synced_at: string | null;
   submitted_at: string | null;
   submission_note: string;
   evidence_url: string;
@@ -265,6 +268,10 @@ interface RadarProjectRow {
   agent_task_count: number;
   human_task_count: number;
   needs_clarification_count: number;
+  player_dismissed: number;
+  dismissed_at: string | null;
+  dismiss_reason: string;
+  dismiss_synced_at: string | null;
   updated_at: string;
 }
 
@@ -650,6 +657,8 @@ function mapFocusTask(row: FocusTaskRow): FocusTask {
     snoozedUntil: row.snoozed_until ?? null,
     snoozeCount: row.snooze_count,
     status: row.status as FocusTask['status'],
+    dismissedAt: row.dismissed_at ?? null,
+    dismissReason: row.dismiss_reason ?? '',
     submittedAt: row.submitted_at,
     submissionNote: row.submission_note,
     evidenceUrl: row.evidence_url,
@@ -676,6 +685,9 @@ function mapRadarProject(row: RadarProjectRow): RadarProject {
     agentTaskCount: row.agent_task_count,
     humanTaskCount: row.human_task_count,
     needsClarificationCount: row.needs_clarification_count,
+    playerDismissed: Boolean(row.player_dismissed),
+    dismissedAt: row.dismissed_at ?? null,
+    dismissReason: row.dismiss_reason ?? '',
     updatedAt: row.updated_at,
   };
 }
@@ -773,6 +785,14 @@ function requireWeightLogRow(db: Db, weightLogId: string): WeightLogRow {
 function requireFocusTaskRow(db: Db, focusTaskId: string): FocusTaskRow {
   const row = db.prepare('SELECT * FROM focus_tasks WHERE id = ?').get(focusTaskId) as FocusTaskRow | undefined;
   if (!row) throw new HttpError(404, 'FOCUS_TASK_NOT_FOUND', '重点任务不存在');
+  return row;
+}
+
+function requireRadarProjectRow(db: Db, radarProjectId: string): RadarProjectRow {
+  const row = db.prepare('SELECT * FROM radar_projects WHERE id = ?').get(radarProjectId) as
+    | RadarProjectRow
+    | undefined;
+  if (!row) throw new HttpError(404, 'RADAR_PROJECT_NOT_FOUND', '雷达项目不存在');
   return row;
 }
 
@@ -3498,6 +3518,182 @@ export function submitFocusTask(
   })();
 }
 
+export interface FocusTaskDismissInput {
+  reason?: string;
+}
+
+export function dismissFocusTask(
+  db: Db,
+  focusTaskId: string,
+  input: FocusTaskDismissInput,
+  nowInput: Date | string = new Date(),
+  authRequired = false,
+  verifierEnabled = false,
+): { focusTask: FocusTask; bootstrap: BootstrapResponse } {
+  const now = toDate(nowInput);
+  const reason = assertNote(input.reason, 300);
+  return db.transaction(() => {
+    const task = requireFocusTaskRow(db, focusTaskId);
+    if (task.status !== 'active' && task.status !== 'pending_review') {
+      throw new HttpError(409, 'FOCUS_TASK_IMMUTABLE', '只有进行中或待验收的重点任务可以弃用');
+    }
+    const nowIso = now.toISOString();
+    db.prepare(
+      `UPDATE focus_tasks
+       SET status = 'dismissed',
+           dismissed_at = ?,
+           dismiss_reason = ?,
+           dismiss_synced_at = NULL,
+           player_restored = 0,
+           submitted_at = NULL,
+           snoozed_until = NULL,
+           updated_at = ?
+       WHERE id = ?`,
+    ).run(nowIso, reason, nowIso, focusTaskId);
+    return {
+      focusTask: mapFocusTask(requireFocusTaskRow(db, focusTaskId)),
+      bootstrap: buildBootstrap(db, authRequired, now, verifierEnabled),
+    };
+  })();
+}
+
+export function restoreFocusTask(
+  db: Db,
+  focusTaskId: string,
+  nowInput: Date | string = new Date(),
+  authRequired = false,
+  verifierEnabled = false,
+): { focusTask: FocusTask; bootstrap: BootstrapResponse } {
+  const now = toDate(nowInput);
+  return db.transaction(() => {
+    const task = requireFocusTaskRow(db, focusTaskId);
+    if (task.status !== 'dismissed') {
+      throw new HttpError(409, 'FOCUS_TASK_NOT_DISMISSED', '只有已弃用的重点任务可以恢复');
+    }
+    if (task.project_external_id) {
+      const parentProject = db
+        .prepare('SELECT player_dismissed FROM radar_projects WHERE external_id = ?')
+        .get(task.project_external_id) as { player_dismissed: number } | undefined;
+      if (parentProject?.player_dismissed) {
+        throw new HttpError(409, 'PROJECT_DISMISSED', '请先在项目雷达中恢复所属项目，再恢复此任务');
+      }
+    }
+    db.prepare(
+      `UPDATE focus_tasks
+       SET status = 'active',
+           dismissed_at = NULL,
+           dismiss_reason = '',
+           dismiss_synced_at = NULL,
+           player_restored = 1,
+           updated_at = ?
+       WHERE id = ?`,
+    ).run(now.toISOString(), focusTaskId);
+    return {
+      focusTask: mapFocusTask(requireFocusTaskRow(db, focusTaskId)),
+      bootstrap: buildBootstrap(db, authRequired, now, verifierEnabled),
+    };
+  })();
+}
+
+export function withdrawFocusTask(
+  db: Db,
+  focusTaskId: string,
+  nowInput: Date | string = new Date(),
+  authRequired = false,
+  verifierEnabled = false,
+): { focusTask: FocusTask; bootstrap: BootstrapResponse } {
+  const now = toDate(nowInput);
+  return db.transaction(() => {
+    const task = requireFocusTaskRow(db, focusTaskId);
+    if (task.status !== 'pending_review') {
+      throw new HttpError(409, 'FOCUS_TASK_NOT_PENDING', '只有待验收的重点任务可以撤回');
+    }
+    db.prepare(
+      `UPDATE focus_tasks
+       SET status = 'active',
+           submitted_at = NULL,
+           updated_at = ?
+       WHERE id = ?`,
+    ).run(now.toISOString(), focusTaskId);
+    return {
+      focusTask: mapFocusTask(requireFocusTaskRow(db, focusTaskId)),
+      bootstrap: buildBootstrap(db, authRequired, now, verifierEnabled),
+    };
+  })();
+}
+
+export interface RadarProjectDismissInput {
+  reason?: string;
+}
+
+export function dismissRadarProject(
+  db: Db,
+  radarProjectId: string,
+  input: RadarProjectDismissInput,
+  nowInput: Date | string = new Date(),
+  authRequired = false,
+  verifierEnabled = false,
+): { radarProject: RadarProject; bootstrap: BootstrapResponse } {
+  const now = toDate(nowInput);
+  const reason = assertNote(input.reason, 300);
+  return db.transaction(() => {
+    const project = requireRadarProjectRow(db, radarProjectId);
+    const nowIso = now.toISOString();
+    db.prepare(
+      `UPDATE radar_projects
+       SET player_dismissed = 1,
+           dismissed_at = ?,
+           dismiss_reason = ?,
+           dismiss_synced_at = NULL,
+           updated_at = ?
+       WHERE id = ?`,
+    ).run(nowIso, reason, nowIso, radarProjectId);
+    db.prepare(
+      `UPDATE focus_tasks
+       SET status = 'dismissed',
+           dismissed_at = ?,
+           dismiss_reason = ?,
+           dismiss_synced_at = ?,
+           player_restored = 0,
+           submitted_at = NULL,
+           snoozed_until = NULL,
+           updated_at = ?
+       WHERE project_external_id = ?
+         AND status IN ('active', 'pending_review')`,
+    ).run(nowIso, reason || '所属项目已弃用', nowIso, nowIso, project.external_id);
+    return {
+      radarProject: mapRadarProject(requireRadarProjectRow(db, radarProjectId)),
+      bootstrap: buildBootstrap(db, authRequired, now, verifierEnabled),
+    };
+  })();
+}
+
+export function restoreRadarProject(
+  db: Db,
+  radarProjectId: string,
+  nowInput: Date | string = new Date(),
+  authRequired = false,
+  verifierEnabled = false,
+): { radarProject: RadarProject; bootstrap: BootstrapResponse } {
+  const now = toDate(nowInput);
+  return db.transaction(() => {
+    requireRadarProjectRow(db, radarProjectId);
+    db.prepare(
+      `UPDATE radar_projects
+       SET player_dismissed = 0,
+           dismissed_at = NULL,
+           dismiss_reason = '',
+           dismiss_synced_at = NULL,
+           updated_at = ?
+       WHERE id = ?`,
+    ).run(now.toISOString(), radarProjectId);
+    return {
+      radarProject: mapRadarProject(requireRadarProjectRow(db, radarProjectId)),
+      bootstrap: buildBootstrap(db, authRequired, now, verifierEnabled),
+    };
+  })();
+}
+
 export interface VerifierPendingResponse {
   pendingMilestones: Milestone[];
   pendingWeightLogs: WeightLog[];
@@ -3534,6 +3730,105 @@ export function getVerifierPending(db: Db): VerifierPendingResponse {
         .all() as EscrowRewardRow[]
     ).map(mapEscrowReward);
     return { pendingMilestones, pendingWeightLogs, pendingFocusTasks, unreleasedEscrow };
+  })();
+}
+
+export interface VerifierDismissalFocusTask {
+  id: string;
+  externalId: string;
+  projectExternalId: string | null;
+  projectTitle: string;
+  title: string;
+  sourceRef: string | null;
+  dismissReason: string;
+  dismissedAt: string | null;
+}
+
+export interface VerifierDismissalRadarProject {
+  id: string;
+  externalId: string;
+  title: string;
+  dismissReason: string;
+  dismissedAt: string | null;
+}
+
+export interface VerifierDismissalsResponse {
+  focusTasks: VerifierDismissalFocusTask[];
+  radarProjects: VerifierDismissalRadarProject[];
+}
+
+export function getVerifierDismissals(db: Db): VerifierDismissalsResponse {
+  return db.transaction(() => {
+    const focusTaskRows = db
+      .prepare(
+        "SELECT * FROM focus_tasks WHERE status = 'dismissed' AND dismiss_synced_at IS NULL ORDER BY dismissed_at ASC, rowid ASC",
+      )
+      .all() as FocusTaskRow[];
+    const radarProjectRows = db
+      .prepare(
+        'SELECT * FROM radar_projects WHERE player_dismissed = 1 AND dismiss_synced_at IS NULL ORDER BY dismissed_at ASC, rowid ASC',
+      )
+      .all() as RadarProjectRow[];
+    return {
+      focusTasks: focusTaskRows.map((row) => {
+        const sourceRef = parseTaskSpecJson(row.spec_json).sourceRef;
+        return {
+          id: row.id,
+          externalId: row.external_id,
+          projectExternalId: row.project_external_id,
+          projectTitle: row.project_title,
+          title: row.title,
+          sourceRef: typeof sourceRef === 'string' ? sourceRef.trim() || null : null,
+          dismissReason: row.dismiss_reason ?? '',
+          dismissedAt: row.dismissed_at ?? null,
+        };
+      }),
+      radarProjects: radarProjectRows.map((row) => ({
+        id: row.id,
+        externalId: row.external_id,
+        title: row.title,
+        dismissReason: row.dismiss_reason ?? '',
+        dismissedAt: row.dismissed_at ?? null,
+      })),
+    };
+  })();
+}
+
+export interface VerifierDismissalsAckInput {
+  focusTaskIds?: string[];
+  radarProjectIds?: string[];
+}
+
+export function ackVerifierDismissals(
+  db: Db,
+  input: VerifierDismissalsAckInput,
+  nowInput: Date | string = new Date(),
+): { ok: true; ackedFocusTasks: number; ackedRadarProjects: number } {
+  const nowIso = toDate(nowInput).toISOString();
+  const focusTaskIds = [...new Set((input.focusTaskIds ?? []).map((id) => id.trim()).filter(Boolean))];
+  const radarProjectIds = [...new Set((input.radarProjectIds ?? []).map((id) => id.trim()).filter(Boolean))];
+  return db.transaction(() => {
+    let ackedFocusTasks = 0;
+    let ackedRadarProjects = 0;
+    if (focusTaskIds.length > 0) {
+      const placeholders = focusTaskIds.map(() => '?').join(', ');
+      const result = db
+        .prepare(
+          `UPDATE focus_tasks SET dismiss_synced_at = ? WHERE status = 'dismissed' AND dismiss_synced_at IS NULL AND id IN (${placeholders})`,
+        )
+        .run(nowIso, ...focusTaskIds);
+      ackedFocusTasks = result.changes;
+    }
+    if (radarProjectIds.length > 0) {
+      const placeholders = radarProjectIds.map(() => '?').join(', ');
+      const result = db
+        .prepare(
+          `UPDATE radar_projects SET dismiss_synced_at = ? WHERE player_dismissed = 1 AND dismiss_synced_at IS NULL AND id IN (${placeholders})`,
+        )
+        .run(nowIso, ...radarProjectIds);
+      ackedRadarProjects = result.changes;
+    }
+    return { ok: true as const, ackedFocusTasks, ackedRadarProjects };
   })();
 }
 
@@ -3790,8 +4085,8 @@ export function approveFocusTask(
     if (task.status === 'completed') {
       throw new HttpError(409, 'FOCUS_TASK_COMPLETED', '该重点任务已完成');
     }
-    if (task.status === 'archived') {
-      throw new HttpError(409, 'FOCUS_TASK_NOT_ACTIVE', '该重点任务已归档');
+    if (task.status !== 'pending_review') {
+      throw new HttpError(409, 'FOCUS_TASK_NOT_PENDING', '只有待核验状态的重点任务可以验收通过');
     }
 
     const nowIso = now.toISOString();
@@ -3874,8 +4169,8 @@ export function rejectFocusTask(
     if (task.status === 'completed') {
       throw new HttpError(409, 'FOCUS_TASK_COMPLETED', '该重点任务已完成，不能驳回');
     }
-    if (task.status === 'archived') {
-      throw new HttpError(409, 'FOCUS_TASK_NOT_ACTIVE', '该重点任务已归档');
+    if (task.status !== 'pending_review') {
+      throw new HttpError(409, 'FOCUS_TASK_NOT_PENDING', '只有待核验状态的重点任务可以驳回');
     }
     const nowIso = now.toISOString();
     db.prepare("UPDATE focus_tasks SET status = 'active', review_note = ?, updated_at = ? WHERE id = ?").run(
@@ -4294,13 +4589,16 @@ export function syncProjects(
 
     let syncedFocusTasks = 0;
     if (focusTasks) {
+      const getProjectDismissal = db.prepare(
+        'SELECT player_dismissed, dismiss_reason FROM radar_projects WHERE external_id = ?',
+      );
       const upsertFocusTask = db.prepare(`
         INSERT INTO focus_tasks (
           id, external_id, project_external_id, project_title, title, priority_score, is_urgent, due_at,
           base_reward_amount, starter_bonus_amount, reward_shards, bucket_id, source, reason, owner_type,
-          readiness, spec_json, status, submitted_at, submission_note, evidence_url, review_note,
-          completed_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, '', '', '', NULL, ?)
+          readiness, spec_json, status, dismissed_at, dismiss_reason, dismiss_synced_at,
+          submitted_at, submission_note, evidence_url, review_note, completed_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, '', '', '', NULL, ?)
         ON CONFLICT(external_id) DO UPDATE SET
           project_external_id = excluded.project_external_id,
           project_title = excluded.project_title,
@@ -4348,10 +4646,6 @@ export function syncProjects(
         const bucketId = task.bucketId
           ? validateBucketRef(db, task.bucketId).id
           : (existing?.bucket_id ?? getDefaultBucketRow(db).id);
-        const status =
-          existing && (existing.status === 'pending_review' || existing.status === 'completed')
-            ? existing.status
-            : 'active';
         const source = (task.source ?? syncSource).trim().slice(0, 100) || syncSource;
         const reason = assertNote(task.reason, 2000);
         const ownerType =
@@ -4372,8 +4666,45 @@ export function syncProjects(
             : existing
               ? parseTaskSpecJson(existing.spec_json)
               : {};
-        const projectExternalId = (task.projectExternalId ?? '').trim() || null;
+        const projectExternalId =
+          task.projectExternalId === undefined
+            ? (existing?.project_external_id ?? null)
+            : (task.projectExternalId ?? '').trim() || null;
         const projectTitle = (task.projectTitle ?? '').trim().slice(0, 200);
+        const projectDismissal = projectExternalId
+          ? (getProjectDismissal.get(projectExternalId) as
+              | { player_dismissed: number; dismiss_reason: string }
+              | undefined)
+          : undefined;
+        const projectDismissed = Boolean(projectDismissal?.player_dismissed);
+        const projectDismissReason =
+          (projectDismissal?.dismiss_reason ?? '').trim() || '所属项目已弃用';
+        let status: FocusTask['status'] = 'active';
+        let dismissedAt: string | null = null;
+        let dismissReason = '';
+        let dismissSyncedAt: string | null = null;
+        if (existing) {
+          if (existing.status === 'pending_review' || existing.status === 'completed') {
+            status = existing.status;
+          } else if (existing.status === 'dismissed') {
+            status = 'dismissed';
+            dismissedAt = existing.dismissed_at;
+            dismissReason = existing.dismiss_reason;
+            dismissSyncedAt = existing.dismiss_synced_at;
+          } else if (projectDismissed) {
+            status = 'dismissed';
+            dismissedAt = nowIso;
+            dismissReason = projectDismissReason;
+            dismissSyncedAt = nowIso;
+          } else {
+            status = existing.status as FocusTask['status'];
+          }
+        } else if (projectDismissed) {
+          status = 'dismissed';
+          dismissedAt = nowIso;
+          dismissReason = projectDismissReason;
+          dismissSyncedAt = nowIso;
+        }
         upsertFocusTask.run(
           randomUUID(),
           externalId,
@@ -4393,8 +4724,33 @@ export function syncProjects(
           readiness,
           JSON.stringify(spec),
           status,
+          dismissedAt,
+          dismissReason,
+          dismissSyncedAt,
           nowIso,
         );
+        if (
+          existing &&
+          projectDismissed &&
+          existing.status !== 'completed' &&
+          existing.status !== 'pending_review' &&
+          existing.status !== 'dismissed'
+        ) {
+          db.prepare(
+            `UPDATE focus_tasks
+             SET status = 'dismissed',
+                 dismissed_at = ?,
+                 dismiss_reason = ?,
+                 dismiss_synced_at = ?,
+                 player_restored = 0,
+                 submitted_at = NULL,
+                 snoozed_until = NULL,
+                 updated_at = ?
+             WHERE id = ?`,
+          ).run(nowIso, projectDismissReason, nowIso, nowIso, existing.id);
+        } else if (existing && existing.status === 'active') {
+          db.prepare('UPDATE focus_tasks SET player_restored = 0 WHERE id = ?').run(existing.id);
+        }
         if (existing && task.spec !== undefined) {
           const preservedIndexes = parseNumberArray(existing.step_progress_json).filter(
             (index) => index < (spec.steps?.length ?? 0),
@@ -4411,12 +4767,12 @@ export function syncProjects(
         const keepIds = focusTasks.map((task) => task.externalId);
         if (keepIds.length === 0) {
           db.prepare(
-            "UPDATE focus_tasks SET status = 'archived', updated_at = ? WHERE status = 'active' AND source = ?",
+            "UPDATE focus_tasks SET status = 'archived', updated_at = ? WHERE status = 'active' AND source = ? AND player_restored = 0",
           ).run(nowIso, syncSource);
         } else {
           const placeholders = keepIds.map(() => '?').join(', ');
           db.prepare(
-            `UPDATE focus_tasks SET status = 'archived', updated_at = ? WHERE status = 'active' AND source = ? AND external_id NOT IN (${placeholders})`,
+            `UPDATE focus_tasks SET status = 'archived', updated_at = ? WHERE status = 'active' AND source = ? AND player_restored = 0 AND external_id NOT IN (${placeholders})`,
           ).run(nowIso, syncSource, ...keepIds);
         }
       }

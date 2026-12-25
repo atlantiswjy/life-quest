@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 import socket
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import urllib.error
@@ -407,6 +408,165 @@ class SilentSyncTests(unittest.TestCase):
         self.assertLessEqual(len(spec["doneCriteria"]), 240)
         for step in spec["steps"]:
             self.assertLessEqual(len(step), 100)
+
+    def test_extract_steps_skips_background_prose_lines(self) -> None:
+        bullet_steps = silent_sync._extract_steps(
+            "- 背景：历史资料\n"
+            "- 现状：当前进度\n"
+            "- 说明：补充信息\n"
+            "- 原因：延期原因\n"
+            "- 联系客户确认时间\n"
+            "- 核对账单并记录结果",
+            "跟进事项",
+        )
+        self.assertEqual(bullet_steps, ["联系客户确认时间", "核对账单并记录结果"])
+
+        prose_steps = silent_sync._extract_steps(
+            "背景：需要整理旧资料\n"
+            "现状：需要检查配置\n"
+            "说明：需要更新文档\n"
+            "原因：需要修复问题\n"
+            "联系客户确认下一步",
+            "跟进事项",
+        )
+        self.assertEqual(prose_steps, ["联系客户确认下一步"])
+
+    def test_sync_dismissals_closes_pauses_and_acks_succeeded_ids(self) -> None:
+        request_calls: list[tuple[str, str, object, str | None]] = []
+        process_calls: list[tuple[list[str], dict[str, object]]] = []
+
+        def fake_request_json(method, url, payload=None, *, api_key=None, timeout=20):
+            request_calls.append((method, url, payload, api_key))
+            if method == "GET":
+                return {
+                    "focusTasks": [
+                        {
+                            "id": "focus-1",
+                            "externalId": "focus:issue:11111111-1111-1111-1111-111111111111",
+                            "dismissReason": "重复任务",
+                        },
+                        {
+                            "id": "focus-2",
+                            "externalId": "legacy:focus:2",
+                            "sourceRef": "GERE-7",
+                            "dismissReason": "",
+                        },
+                    ],
+                    "radarProjects": [
+                        {
+                            "id": "radar-1",
+                            "externalId": "multica:22222222-2222-2222-2222-222222222222",
+                            "title": "项目甲",
+                        },
+                        {
+                            "id": "radar-2",
+                            "externalId": "local:radar-2",
+                            "title": "项目乙",
+                        },
+                    ],
+                }
+            return {"ok": True}
+
+        def fake_run(command, **kwargs):
+            process_calls.append((command, kwargs))
+            return subprocess.CompletedProcess(command, 0)
+
+        with (
+            patch("silent_sync.request_json", side_effect=fake_request_json),
+            patch("silent_sync.subprocess.run", side_effect=fake_run),
+            patch("silent_sync.no_window_kwargs", return_value={"creationflags": 512}),
+        ):
+            result = silent_sync.sync_dismissals_to_board("", "unit-test-key", "sync_board.py")
+
+        self.assertEqual(result, {"closedIssues": 2, "pausedProjects": 1})
+        self.assertEqual(
+            request_calls[0],
+            ("GET", "/api/verifier/dismissals", None, "unit-test-key"),
+        )
+        self.assertEqual(
+            request_calls[-1],
+            (
+                "POST",
+                "/api/verifier/dismissals/ack",
+                {
+                    "focusTaskIds": ["focus-1", "focus-2"],
+                    "radarProjectIds": ["radar-1"],
+                },
+                "unit-test-key",
+            ),
+        )
+        self.assertEqual(
+            [call[0][4:] for call in process_calls],
+            [
+                [
+                    "close-issue",
+                    "--ref",
+                    "11111111-1111-1111-1111-111111111111",
+                    "--status",
+                    "cancelled",
+                    "--comment",
+                    "在人生赏金中标记弃用：重复任务",
+                ],
+                [
+                    "close-issue",
+                    "--ref",
+                    "GERE-7",
+                    "--status",
+                    "cancelled",
+                    "--comment",
+                    "在人生赏金中标记弃用：已弃用",
+                ],
+                [
+                    "update-project-status",
+                    "--project",
+                    "22222222-2222-2222-2222-222222222222",
+                    "--status",
+                    "paused",
+                ],
+            ],
+        )
+        for _, kwargs in process_calls:
+            self.assertEqual(kwargs["timeout"], 30)
+            self.assertEqual(kwargs["creationflags"], 512)
+            self.assertTrue(kwargs["capture_output"])
+            self.assertTrue(kwargs["text"])
+            self.assertEqual(kwargs["encoding"], "utf-8")
+
+    def test_sync_dismissals_does_not_ack_failed_cli_calls(self) -> None:
+        ack_payloads: list[object] = []
+        failed_refs = {"fail-issue", "fail-project"}
+
+        def fake_request_json(method, url, payload=None, *, api_key=None, timeout=20):
+            if method == "GET":
+                return {
+                    "focusTasks": [
+                        {"id": "focus-fail", "externalId": "focus:issue:fail-issue"},
+                        {"id": "focus-ok", "externalId": "focus:issue:ok-issue"},
+                    ],
+                    "radarProjects": [
+                        {"id": "radar-fail", "externalId": "multica:fail-project"},
+                        {"id": "radar-ok", "externalId": "multica:ok-project"},
+                    ],
+                }
+            ack_payloads.append(payload)
+            return {"ok": True}
+
+        def fake_run(command, **kwargs):
+            failed = any(ref in command for ref in failed_refs)
+            return subprocess.CompletedProcess(command, 1 if failed else 0)
+
+        with (
+            patch("silent_sync.request_json", side_effect=fake_request_json),
+            patch("silent_sync.subprocess.run", side_effect=fake_run),
+            patch("silent_sync.no_window_kwargs", return_value={}),
+        ):
+            result = silent_sync.sync_dismissals_to_board("", "unit-test-key", "sync_board.py")
+
+        self.assertEqual(result, {"closedIssues": 1, "pausedProjects": 1})
+        self.assertEqual(
+            ack_payloads,
+            [{"focusTaskIds": ["focus-ok"], "radarProjectIds": ["radar-ok"]}],
+        )
 
 
 class OutboxTests(unittest.TestCase):
