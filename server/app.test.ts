@@ -1000,7 +1000,7 @@ describe('buckets and transfers', () => {
     expect((await api.post('/api/buckets').send({ name: '   ' })).status).toBe(400);
   });
 
-  it('transfers only from the default bucket to an active bucket without overdraft', async () => {
+  it('transfers between any active buckets without overdraft and blocks archived buckets', async () => {
     await earnGeneral45(api);
     const before = await api.get('/api/bootstrap');
     expect(before.body.buckets.find((bucket: Bucket) => bucket.id === 'general').balance).toBe(45);
@@ -1019,11 +1019,19 @@ describe('buckets and transfers', () => {
     expect(transfers).toHaveLength(2);
     expect(transfers.map((entry) => entry.amountDelta).sort((a, b) => a - b)).toEqual([-40, 40]);
 
-    const notDefault = await api
+    const subTransfer = await api
       .post('/api/buckets/transfer')
       .send({ fromBucketId: 'tech', toBucketId: 'apparel', amount: 10 });
-    expect(notDefault.status).toBe(400);
-    expect(notDefault.body.error).toBe('TRANSFER_SOURCE_NOT_DEFAULT');
+    expect(subTransfer.status).toBe(200);
+    expect(subTransfer.body.bootstrap.buckets.find((b: Bucket) => b.id === 'tech')!.balance).toBe(30);
+    expect(subTransfer.body.bootstrap.buckets.find((b: Bucket) => b.id === 'apparel')!.balance).toBe(10);
+    expect(subTransfer.body.bootstrap.stats.totalBalance).toBe(45);
+
+    // Move back so subsequent assertions see tech=40
+    const backTransfer = await api
+      .post('/api/buckets/transfer')
+      .send({ fromBucketId: 'apparel', toBucketId: 'tech', amount: 10 });
+    expect(backTransfer.status).toBe(200);
 
     const overdraft = await api
       .post('/api/buckets/transfer')

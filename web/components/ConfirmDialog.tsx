@@ -1,3 +1,5 @@
+import { createPortal } from "react-dom";
+
 export function ConfirmDialog({
   title,
   message,
@@ -17,16 +19,16 @@ export function ConfirmDialog({
   onConfirm: () => void;
   onClose: () => void;
 }) {
-  return (
+  const content = (
     <div
-      className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/45 p-4 backdrop-blur-[2px]"
+      className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/45 p-4 text-stone-900 backdrop-blur-[2px] dark:text-slate-100"
       onClick={onClose}
       role="alertdialog"
       aria-modal="true"
       aria-label={title}
     >
-      <div className="card w-full max-w-sm animate-pop p-5" onClick={(event) => event.stopPropagation()}>
-        <h3 className="text-base font-bold">{title}</h3>
+      <div className="card w-full max-w-sm animate-pop p-5 text-stone-900 dark:text-slate-100" onClick={(event) => event.stopPropagation()}>
+        <h3 className="text-base font-bold text-stone-900 dark:text-slate-100">{title}</h3>
         <p className="mt-2 text-sm leading-relaxed text-stone-600 dark:text-slate-300">{message}</p>
         <div className="mt-5 flex gap-2">
           <button type="button" className="btn-soft flex-1" onClick={onClose} disabled={busy}>
@@ -44,4 +46,5 @@ export function ConfirmDialog({
       </div>
     </div>
   );
+  return typeof document !== "undefined" ? createPortal(content, document.body) : content;
 }

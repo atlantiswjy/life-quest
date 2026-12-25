@@ -1,5 +1,6 @@
 import { Archive, ArchiveRestore, ChevronDown, ChevronUp, Download, KeyRound, LogOut, Monitor, Moon, Pencil, Plus, Settings, Sun, X } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
+import { createPortal } from "react-dom";
 import type { ActionItem, Bucket, LedgerEntry, LedgerType } from "../../shared/types";
 import { api, ApiError, authApi, exportApi } from "../api";
 import { clearQueue } from "../offlineQueue";
@@ -169,10 +170,10 @@ export function SettingsDrawer({ onClose }: { onClose: () => void }) {
     }
   };
 
-  return (
-    <div className="fixed inset-0 z-[60] flex justify-end bg-slate-950/45 backdrop-blur-[2px]" onClick={onClose} role="dialog" aria-modal="true" aria-label="设置">
+  const drawer = (
+    <div className="fixed inset-0 z-[60] flex justify-end bg-slate-950/45 text-stone-900 backdrop-blur-[2px] dark:text-slate-100" onClick={onClose} role="dialog" aria-modal="true" aria-label="设置">
       <aside
-        className="card flex h-full w-full max-w-md flex-col rounded-none border-y-0 border-r-0 animate-toast-in sm:max-w-lg sm:rounded-l-3xl"
+        className="card flex h-full w-full max-w-md flex-col rounded-none border-y-0 border-r-0 text-stone-900 animate-toast-in sm:max-w-lg sm:rounded-l-3xl dark:text-slate-100"
         onClick={(event) => event.stopPropagation()}
       >
         <header className="safe-top flex items-center justify-between border-b border-stone-200/70 px-5 py-4 dark:border-slate-700/60">
@@ -459,6 +460,8 @@ export function SettingsDrawer({ onClose }: { onClose: () => void }) {
       )}
     </div>
   );
+
+  return typeof document !== "undefined" ? createPortal(drawer, document.body) : drawer;
 }
 
 function LedgerIcon({ type }: { type: LedgerType }) {

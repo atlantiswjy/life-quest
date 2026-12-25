@@ -331,25 +331,28 @@ export function TodayTab() {
             </div>
           )}
           <div className="-mx-1 mt-4 flex gap-2 overflow-x-auto px-1 pb-1 no-scrollbar sm:mx-0 sm:grid sm:grid-cols-2 sm:gap-2.5 sm:overflow-visible sm:px-0 sm:pb-0 xl:grid-cols-4">
-            {activeBuckets.map((bucket) => (
-              <div key={bucket.id} className="flex min-w-[150px] shrink-0 items-center justify-between gap-2 rounded-2xl bg-white/95 px-3 py-2.5 text-stone-900 shadow-sm sm:min-w-0 dark:bg-slate-900/80 dark:text-white">
-                <div className="min-w-0">
-                  <p className="truncate text-xs font-medium text-stone-500 dark:text-slate-400">{bucket.name}</p>
-                  <p className="tnum text-sm font-bold">{yuan(bucket.balance)}</p>
+            {activeBuckets.map((bucket) => {
+              const anyPositive = activeBuckets.some((item) => item.balance > 0);
+              const showTransfer = anyPositive ? bucket.balance > 0 : bucket.isDefault;
+              return (
+                <div key={bucket.id} className="flex min-w-[150px] shrink-0 items-center justify-between gap-2 rounded-2xl bg-white/95 px-3 py-2.5 text-stone-900 shadow-sm sm:min-w-0 dark:bg-slate-900/80 dark:text-white">
+                  <div className="min-w-0">
+                    <p className="truncate text-xs font-medium text-stone-500 dark:text-slate-400">{bucket.name}</p>
+                    <p className="tnum text-sm font-bold">{yuan(bucket.balance)}</p>
+                  </div>
+                  {showTransfer && (
+                    <button
+                      type="button"
+                      onClick={() => setTransferTarget(bucket.id)}
+                      className="press shrink-0 rounded-full bg-amber-100 px-2.5 py-1 text-[11px] font-bold text-amber-700 hover:bg-amber-200/80 dark:bg-amber-400/20 dark:text-amber-300"
+                    >
+                      划转
+                    </button>
+                  )}
                 </div>
-                {!bucket.isDefault ? null : (
-                  <button
-                    type="button"
-                    onClick={() => setTransferTarget("")}
-                    className="press shrink-0 rounded-full bg-amber-100 px-2.5 py-1 text-[11px] font-bold text-amber-700 dark:bg-amber-400/20 dark:text-amber-300"
-                  >
-                    划转
-                  </button>
-                )}
-              </div>
-            ))}
+              );
+            })}
           </div>
-          {transferTarget !== null && <TransferModal targetId={transferTarget} onClose={() => setTransferTarget(null)} />}
         </div>
       </section>
 
@@ -603,6 +606,7 @@ export function TodayTab() {
       <ProjectRadar projects={data.radarProjects} syncStale={Boolean(stats.syncHealth?.stale)} />
       </div>
 
+      {transferTarget !== null && <TransferModal fromId={transferTarget || undefined} onClose={() => setTransferTarget(null)} />}
       {actionModal && <ActionFormModal action={actionModal.action} onClose={() => setActionModal(null)} />}
     </div>
   );

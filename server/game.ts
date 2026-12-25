@@ -3178,8 +3178,8 @@ export function transferBucket(
   const now = toDate(nowInput);
   return db.transaction(() => {
     const from = requireBucketRow(db, fromBucketId);
-    if (!from.is_default) {
-      throw new HttpError(400, 'TRANSFER_SOURCE_NOT_DEFAULT', '只能从默认综合额度池转出');
+    if (from.archived) {
+      throw new HttpError(400, 'BUCKET_ARCHIVED', '转出额度池已归档');
     }
     const to = requireBucketRow(db, toBucketId);
     if (to.id === from.id) {
