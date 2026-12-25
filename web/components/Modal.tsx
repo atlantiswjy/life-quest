@@ -38,7 +38,7 @@ export function Modal({
       aria-label={title}
     >
       <div
-        className={`card flex max-h-[88dvh] w-full animate-toast-in flex-col overflow-hidden rounded-b-none text-stone-900 sm:rounded-3xl dark:text-slate-100 ${wide ? "sm:max-w-2xl" : "sm:max-w-md"}`}
+        className={`card flex max-h-[88dvh] w-full animate-toast-in flex-col overflow-hidden rounded-b-none bg-white text-stone-900 sm:rounded-3xl dark:bg-slate-900 dark:text-slate-100 ${wide ? "sm:max-w-2xl" : "sm:max-w-md"}`}
         onClick={(event) => event.stopPropagation()}
       >
         <header className="flex shrink-0 items-center justify-between border-b border-stone-200/70 px-5 py-4 dark:border-slate-700/60">

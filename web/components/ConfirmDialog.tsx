@@ -27,7 +27,7 @@ export function ConfirmDialog({
       aria-modal="true"
       aria-label={title}
     >
-      <div className="card w-full max-w-sm animate-pop p-5 text-stone-900 dark:text-slate-100" onClick={(event) => event.stopPropagation()}>
+      <div className="card w-full max-w-sm animate-pop bg-white p-5 text-stone-900 dark:bg-slate-900 dark:text-slate-100" onClick={(event) => event.stopPropagation()}>
         <h3 className="text-base font-bold text-stone-900 dark:text-slate-100">{title}</h3>
         <p className="mt-2 text-sm leading-relaxed text-stone-600 dark:text-slate-300">{message}</p>
         <div className="mt-5 flex gap-2">

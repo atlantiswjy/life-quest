@@ -173,7 +173,7 @@ export function SettingsDrawer({ onClose }: { onClose: () => void }) {
   const drawer = (
     <div className="fixed inset-0 z-[60] flex justify-end bg-slate-950/45 text-stone-900 backdrop-blur-[2px] dark:text-slate-100" onClick={onClose} role="dialog" aria-modal="true" aria-label="设置">
       <aside
-        className="card flex h-full w-full max-w-md flex-col rounded-none border-y-0 border-r-0 text-stone-900 animate-toast-in sm:max-w-lg sm:rounded-l-3xl dark:text-slate-100"
+        className="card flex h-full w-full max-w-md flex-col rounded-none border-y-0 border-r-0 bg-white text-stone-900 animate-toast-in sm:max-w-lg sm:rounded-l-3xl dark:bg-slate-900 dark:text-slate-100"
         onClick={(event) => event.stopPropagation()}
       >
         <header className="safe-top flex items-center justify-between border-b border-stone-200/70 px-5 py-4 dark:border-slate-700/60">
